@@ -13,7 +13,7 @@ from urllib.robotparser import RobotFileParser
 
 from .adapters import HuaweiCommunityAdapter
 from .config import AppConfig
-from .exporter import export_store
+from .exporter import build_summary_xlsx_name, export_store
 from .http_client import CrawlStoppedError, ResilientHttpClient
 from .models import CrawlRequest, LogEntry, TaskSnapshot, local_now_hms, utc_now_iso
 from .parser import guess_default_sitemaps, parse_html_page, parse_robots_txt, parse_sitemap_bytes
@@ -65,6 +65,13 @@ class SiteCrawler:
         self._export_lock = threading.Lock()
 
         # Live runtime tracking
+        self._cache_mode = req.effective_cache_mode()
+        self._xlsx_filename = build_summary_xlsx_name(
+            site_label=self.policy.domain_dir_name,
+            entry_url=self.policy.entry_url,
+            scope=self.policy.scope,
+        )
+        self._cached_before_urls = 0
         self._status = "idle"
         self._phase = "init"
         self._current_url = self.policy.entry_url
@@ -159,13 +166,17 @@ class SiteCrawler:
             scope=self.policy.scope,
             scope_description=self.policy.description,
             crawl_mode=self.req.crawl_mode,
+            cache_mode=self._cache_mode,
             domain_dir_name=self.policy.domain_dir_name,
             output_dir=str(self.output_dir),
+            xlsx_filename=self._xlsx_filename,
             status=status,
             phase=phase,
             phase_label=PHASE_LABELS.get(phase, phase),
             current_url=current_url,
             adapter_name=adapter_name,
+            cached_before_urls=self._cached_before_urls,
+            newly_added_urls=max(0, stats["discovered_urls"] - self._cached_before_urls),
             discovered_urls=stats["discovered_urls"],
             crawled_pages=stats["crawled_pages"],
             structure_urls=stats["structure_urls"],
@@ -299,11 +310,15 @@ class SiteCrawler:
     def export_snapshot(self, reason: str = "manual") -> dict[str, Any]:
         """Thread-safe on-demand or automatic export to output/<domain>/."""
         with self._export_lock:
+            cur_total = self.store.get_stats()["discovered_urls"]
             extra_meta = {
                 "task_id": self.task_id,
                 "scope": self.policy.scope,
                 "scope_description": self.policy.description,
                 "crawl_mode": self.req.crawl_mode,
+                "cache_mode": self._cache_mode,
+                "cached_before_urls": self._cached_before_urls,
+                "newly_added_urls": max(0, cur_total - self._cached_before_urls),
                 "domain_dir_name": self.policy.domain_dir_name,
                 "adapter_name": self._adapter_name,
                 "export_reason": reason,
@@ -322,6 +337,8 @@ class SiteCrawler:
             with self._state_lock:
                 self._exported_files = res["files"]
                 self._split_domain_dirs = res.get("split_domain_dirs", [])
+                if res.get("xlsx_filename"):
+                    self._xlsx_filename = res["xlsx_filename"]
             self._emit_snapshot(force=True)
             return res
 
@@ -723,8 +740,8 @@ class SiteCrawler:
         def _hit_page_limit() -> bool:
             if max_pages_cap <= 0:
                 return False
-            st = self.store.get_stats()
-            return (st["crawled_pages"] + st["failed_pages"]) >= max_pages_cap
+            with self._state_lock:
+                return self._crawled_this_run >= max_pages_cap
 
         def worker_loop() -> None:
             nonlocal in_flight
@@ -801,18 +818,42 @@ class SiteCrawler:
             self.log("INFO", f"抓取范围：{self.policy.description}")
             self.log("INFO", f"输出目录：{self.output_dir}")
 
-            if self.req.reset_progress:
-                self.log("WARN", "已勾选「清空历史断点」，重置当前域名数据库...")
+            if self._cache_mode == "clear":
+                self.log("WARN", "已选择「清除缓存重新抓取」：正在清空该域名历史缓存与旧报表...")
                 self.store.clear_all()
+                self._cached_before_urls = 0
+                for old_file in list(self.output_dir.iterdir()):
+                    if old_file.is_file() and (
+                        old_file.name in ("urls.txt", "urls.csv", "summary.csv", "summary.json", "structure_tree.json")
+                        or old_file.name.endswith("summary.xlsx")
+                    ):
+                        try:
+                            old_file.unlink()
+                        except Exception:
+                            pass
             else:
-                recovered = self.store.reset_in_progress_to_pending()
-                if recovered > 0:
-                    self.log("INFO", f"从断点恢复 {recovered} 条未完成队列任务。")
+                self._cached_before_urls = self.store.get_stats()["discovered_urls"]
+                if self._cached_before_urls > 0:
+                    prep = self.store.prepare_supplement(
+                        seed_urls=self.policy.seed_urls,
+                        retry_failed=True,
+                        refresh_structure=True,
+                    )
+                    self.log(
+                        "STAGE",
+                        f"已选择「基于缓存补充抓取」：命中历史缓存 {self._cached_before_urls} 条 URL"
+                        f"（恢复在途 {prep['recovered_in_progress']}、重试失败 {prep['retried_failed']}、"
+                        f"重扫主结构入口 {prep['refreshed_structure']}），已缓存详细页自动跳过，完成后生成新汇总表 {self._xlsx_filename}。",
+                    )
+                else:
+                    self.store.reset_in_progress_to_pending()
+                    self.log("INFO", f"该域名暂无历史缓存，将直接首次抓取并输出 {self._xlsx_filename}。")
 
             self.store.set_meta("entry_url", self.policy.entry_url)
             self.store.set_meta("scope", self.policy.scope)
             self.store.set_meta("scope_description", self.policy.description)
             self.store.set_meta("domain_dir_name", self.policy.domain_dir_name)
+            self.store.set_meta("cache_mode", self._cache_mode)
             self.store.set_meta("request", self.req.to_dict())
 
             # Optional Site Adapter detection (e.g. Huawei Community)
@@ -842,7 +883,7 @@ class SiteCrawler:
 
             # Probe entry page first (handles canonical redirects like http->https or apex->www before sitemap/BFS)
             homepage_html = ""
-            if self.store.get_stats()["crawled_pages"] == 0:
+            if self._crawled_this_run == 0:
                 seed_batch = self.store.pop_next_batch("structure", batch_size=1)
                 if seed_batch:
                     with self._state_lock:
@@ -949,11 +990,17 @@ class SiteCrawler:
         split_note = ""
         if res.get("split_domain_dirs"):
             split_note = f"；并已按单域名拆分导出 {len(res['split_domain_dirs'])} 个独立子域文件夹"
+        added_note = (
+            f"（缓存原有 {self._cached_before_urls}，本次补充 +{max(0, st_final['discovered_urls'] - self._cached_before_urls)}）"
+            if self._cache_mode == "supplement" and self._cached_before_urls > 0
+            else ""
+        )
+        xlsx_note = f"，Excel 报告：{res['xlsx_filename']}" if res.get("xlsx_filename") else ""
         self.log(
             "SUCCESS",
-            f"全部导出完成！共去重 URL {st_final['discovered_urls']} 条"
+            f"全部导出完成！共去重 URL {st_final['discovered_urls']} 条{added_note}"
             f"（主结构 {st_final['structure_urls']} / 详细 {st_final['detail_urls']}），"
-            f"输出目录：{self.output_dir}{split_note}",
+            f"输出目录：{self.output_dir}{xlsx_note}{split_note}",
         )
         self._emit_snapshot(force=True)
 

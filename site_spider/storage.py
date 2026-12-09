@@ -111,6 +111,70 @@ class SiteUrlStore:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
+    def prepare_supplement(
+        self,
+        seed_urls: list[str],
+        retry_failed: bool = True,
+        refresh_structure: bool = True,
+    ) -> dict[str, int]:
+        """Prepare existing cache for incremental/supplemental crawl while keeping cached detail pages."""
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._conn.cursor()
+            # 1. Recover interrupted in_progress tasks
+            recovered = int(
+                cur.execute(
+                    "UPDATE crawl_queue SET status = 'pending', updated_at = ? WHERE status = 'in_progress';",
+                    (now,),
+                ).rowcount
+                or 0
+            )
+            # 2. Retry previously failed pages
+            retried_failed = 0
+            if retry_failed:
+                retried_failed = int(
+                    cur.execute(
+                        "UPDATE crawl_queue SET status = 'pending', updated_at = ? WHERE status = 'failed';",
+                        (now,),
+                    ).rowcount
+                    or 0
+                )
+            # 3. Allow sitemap re-discovery to pick up newly added URLs (existing URLs stay deduplicated)
+            cleared_sitemaps = int(
+                cur.execute("DELETE FROM completed_tasks WHERE task_key LIKE 'sitemap:%';").rowcount or 0
+            )
+            # 4. Re-queue seed URLs & shallow structure pages (depth <= 1) so newly published links are discovered,
+            #    while already-crawled detail pages remain 'done' (cache hit).
+            refreshed_struct = 0
+            if refresh_structure:
+                refreshed_struct = int(
+                    cur.execute(
+                        """
+                        UPDATE crawl_queue
+                        SET status = 'pending', updated_at = ?
+                        WHERE phase = 'structure' AND depth <= 1 AND status = 'done';
+                        """,
+                        (now,),
+                    ).rowcount
+                    or 0
+                )
+            for seed in seed_urls:
+                cur.execute(
+                    """
+                    UPDATE crawl_queue
+                    SET status = 'pending', phase = 'structure', priority = 0, updated_at = ?
+                    WHERE url = ?;
+                    """,
+                    (now, seed),
+                )
+            self._conn.commit()
+        return {
+            "recovered_in_progress": recovered,
+            "retried_failed": retried_failed,
+            "cleared_sitemaps": cleared_sitemaps,
+            "refreshed_structure": refreshed_struct,
+        }
+
     def set_meta(self, key: str, value: Any) -> None:
         raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         with self._lock:

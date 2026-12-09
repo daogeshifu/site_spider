@@ -21,16 +21,21 @@
    - 抓取中可随时点击 **「暂停抓取」**，在途请求安全落盘并立即导出当前阶段快照报表；
    - 点击 **「继续抓取」** 从 SQLite 持久化队列无缝续跑；
    - 点击 **「停止并导出」** 立即结束并输出全量报表。
-4. **单域名文件夹独立导出**：
-   - 自动输出到 `output/<domain>/`（如 `output/docs.python.org/`、`output/consumer.huawei.com/`）：
-     - `summary.xlsx`：多 Sheet 样式化 Excel（`汇总统计` + `URL详情`）
+4. **已爬取站点缓存策略选择**：
+   - 输入任意已爬取过的域名时自动检测历史缓存并展示缓存数量，可选择：
+     - **基于缓存补充抓取并生成新汇总表格 (`supplement`)**：保留历史缓存 URL，跳过已抓详情页，自动续跑队列、重试失败页、重扫入口与 Sitemap 发现新增链接，并合并生成全新的 `<域名/url>_summary.xlsx`；
+     - **清除缓存重新抓取 (`clear`)**：彻底清空该域名历史数据库与旧报表，从零完整重爬。
+   - 在历史域名查看界面也支持一键「基于缓存补充抓取」「清除缓存重新抓取」或「重新生成带图表 Excel」。
+5. **单域名文件夹独立导出（带图表美化 Excel）**：
+   - 自动输出到 `output/<domain>/`（如 `output/consumer.huawei.com/`）：
+     - `<域名/url>_summary.xlsx`：三 Sheet 视觉优化 Excel 报告（`概览仪表盘` 含 5 项 KPI 卡片 + 环形图/水平堆积条形图/垂直柱状图、`栏目结构汇总`、`URL明细` 含状态标签与超链接）
      - `summary.csv`：全站概览 + 一/二/三级栏目汇总 + URL 明细（UTF-8-SIG）
      - `urls.csv`：全量结构化 URL 明细
      - `urls.txt`：去重纯文本 URL 列表
      - `summary.json` & `structure_tree.json`：统计与树形结构 JSON
-     - `site_urls.db`：SQLite 数据库（支持断点续传）
+     - `site_urls.db`：SQLite 数据库（支持断点续传与补充抓取）
      - `crawl.log`：完整运行日志
-5. **零强依赖启动**：核心 Web 服务、爬虫、HTML/XML 解析、SQLite 存储与 `.env` 加载均基于 Python 3.9+ 标准库实现；安装 `openpyxl` 后自动启用 `summary.xlsx` 导出。
+6. **零强依赖启动**：核心 Web 服务、爬虫、HTML/XML 解析、SQLite 存储与 `.env` 加载均基于 Python 3.9+ 标准库实现；安装 `openpyxl` 后自动启用带图表的 `<域名/url>_summary.xlsx` 导出。
 
 ---
 

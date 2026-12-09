@@ -44,7 +44,13 @@ class CrawlRequest:
     enable_site_adapters: bool = True
     split_subdomain_output: bool = True
     export_xlsx: bool = True
-    reset_progress: bool = False
+    cache_mode: str = "supplement"  # supplement (基于缓存补充抓取) | clear (清除缓存重新抓取)
+    reset_progress: bool = False  # backward-compatible alias for cache_mode="clear"
+
+    def effective_cache_mode(self) -> str:
+        if self.reset_progress or self.cache_mode == "clear":
+            return "clear"
+        return "supplement"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -73,14 +79,18 @@ class TaskSnapshot:
     scope: str
     scope_description: str
     crawl_mode: str
+    cache_mode: str
     domain_dir_name: str
     output_dir: str
+    xlsx_filename: str = ""
     status: str = "idle"  # idle | running | pausing | paused | completed | stopped | error
     phase: str = "init"  # init | sitemap | structure | detail | exporting | done
     phase_label: str = "准备中"
     current_url: str = ""
     adapter_name: str = ""
 
+    cached_before_urls: int = 0
+    newly_added_urls: int = 0
     discovered_urls: int = 0
     crawled_pages: int = 0
     structure_urls: int = 0

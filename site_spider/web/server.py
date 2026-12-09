@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AppConfig
+from ..exporter import build_summary_xlsx_name
 from ..models import CrawlRequest
 from ..scope import ScopePolicy
 from ..task_manager import TaskManager
@@ -254,6 +255,12 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                 )
                 preview = policy.preview_dict()
                 preview["output_root"] = str(self.server.app_config.output_dir)
+                preview["xlsx_filename"] = build_summary_xlsx_name(
+                    site_label=policy.domain_dir_name,
+                    entry_url=policy.entry_url,
+                    scope=policy.scope,
+                )
+                preview["cache_info"] = self.server.manager.inspect_domain_cache(policy.domain_dir_name)
                 self._send_json({"ok": True, "preview": preview})
                 return
 
@@ -263,6 +270,11 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                 if not url:
                     self._send_error_json(400, "请输入要抓取的目标 URL")
                     return
+                raw_cache_mode = str(body.get("cache_mode") or "").strip().lower()
+                reset_flag = bool(body.get("reset_progress", False))
+                if raw_cache_mode not in ("supplement", "clear"):
+                    raw_cache_mode = "clear" if reset_flag else "supplement"
+
                 req = CrawlRequest(
                     url=url,
                     scope=str(body.get("scope") or cfg.default_scope),
@@ -281,10 +293,17 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     enable_site_adapters=bool(body.get("enable_site_adapters", cfg.enable_site_adapters)),
                     split_subdomain_output=bool(body.get("split_subdomain_output", cfg.split_subdomain_output)),
                     export_xlsx=bool(body.get("export_xlsx", cfg.export_xlsx)),
-                    reset_progress=bool(body.get("reset_progress", False)),
+                    cache_mode=raw_cache_mode,
+                    reset_progress=(raw_cache_mode == "clear"),
                 )
                 snap = self.server.manager.start_task(req)
                 self._send_json({"ok": True, "task": snap})
+                return
+
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "domains" and parts[3] == "regenerate-summary":
+                domain = parts[2]
+                res = self.server.manager.regenerate_domain_summary(domain)
+                self._send_json({"ok": True, "export": res})
                 return
 
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "tasks":

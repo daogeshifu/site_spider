@@ -1,395 +1,285 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Site Spider · 通用站点 URL 结构爬虫</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Site Spider · 站点抓取工作台</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- 顶部栏 -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-logo" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M12 2v4m0 12v4M2 12h4m12 0h4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M19.07 4.93l-2.83 2.83M7.76 16.24l-2.83 2.83"></path>
-          </svg>
-        </div>
-        <div>
-          <h1 class="brand-title">Site Spider</h1>
-          <p class="brand-sub">通用站点 URL 结构爬虫 · 先主结构 → 再详细 URL · 单域名独立输出</p>
-        </div>
+  <header class="topbar">
+    <div class="page-width topbar-inner">
+      <a class="brand" href="#workspace">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#topology-star-3"></use></svg></span>
+        Site Spider
+      </a>
+      <nav class="top-navigation" aria-label="工作台导航">
+        <a href="#crawl-config">抓取配置</a>
+        <a href="#liveResultSection">抓取结果</a>
+      </nav>
+      <div class="history-picker">
+        <label for="domainHistorySelect">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#history"></use></svg>
+          <span>历史记录</span>
+        </label>
+        <select id="domainHistorySelect"><option value="">选择历史站点</option></select>
       </div>
+    </div>
+  </header>
 
-      <div class="topbar-right">
-        <div class="history-picker">
-          <label for="domainHistorySelect">历史域名目录</label>
-          <select id="domainHistorySelect">
-            <option value="">-- 选择已抓取域名查看 --</option>
-          </select>
-        </div>
-        <div id="globalStatusBadge" class="status-badge status-idle">
-          <span class="status-dot"></span>
-          <span id="globalStatusText">待命中</span>
-        </div>
-      </div>
-    </header>
+  <main class="page-width workspace" id="workspace">
+    <div class="page-heading">
+      <h1>站点抓取工作台</h1>
+      <p>从 Sitemap 和站内链接发现页面，按栏目查看 URL 与抓取报告。</p>
+    </div>
+    <div id="toastBanner" class="toast hidden" role="status"></div>
 
-    <main class="main-container">
-      <!-- 错误/成功提示横幅 -->
-      <div id="toastBanner" class="toast hidden" role="status"></div>
-
-      <!-- 上半区：任务输入与抓取控制面板 -->
-      <section class="card config-card">
-        <div class="card-header">
-          <div>
-            <h2>1. 目标站点与抓取范围配置</h2>
-            <p class="card-desc">输入任意站点 URL，系统将先解析 Sitemap 与站点主结构，再顺着主结构抓取全部详细 URL 并输出至对应单域名文件夹。</p>
-          </div>
-          <div id="outputFolderPreview" class="folder-pill">
-            <span>输出目录：</span>
-            <code id="outputFolderPath">output/&lt;domain&gt;/</code>
-          </div>
+    <div class="workspace-grid">
+      <section class="card config-card" id="crawl-config" aria-labelledby="configHeading">
+        <div class="card-heading">
+          <span class="heading-icon"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#adjustments-horizontal"></use></svg></span>
+          <h2 id="configHeading">抓取配置</h2>
         </div>
 
-        <!-- URL 输入行 -->
-        <div class="url-row">
-          <div class="url-input-wrap">
-            <span class="url-prefix-icon">URL</span>
-            <input
-              id="targetUrl"
-              type="url"
-              placeholder="输入目标网址，例如 https://docs.python.org/3/ 或 https://consumer.huawei.com/de/community/"
-              autocomplete="off"
-              spellcheck="false"
-            />
-          </div>
-          <button id="btnStart" class="btn btn-primary" type="button">
-            <span>开始抓取</span>
-          </button>
-          <button id="btnPauseResume" class="btn btn-warning hidden" type="button">
-            <span id="btnPauseResumeLabel">暂停抓取</span>
-          </button>
-          <button id="btnStop" class="btn btn-danger hidden" type="button">
-            <span>停止并导出</span>
-          </button>
-          <button id="btnExportNow" class="btn btn-secondary hidden" type="button" title="将当前已采集到的进度立即生成报表文件">
-            <span>立即导出</span>
-          </button>
-        </div>
-
-        <!-- 解析预览条 -->
-        <div id="urlMetaStrip" class="meta-strip hidden">
-          <span>当前主机：<strong id="metaHost">-</strong></span>
-          <span class="meta-sep">·</span>
-          <span>主域名：<strong id="metaRegDomain">-</strong></span>
-          <span class="meta-sep">·</span>
-          <span>当前子目录前缀：<strong id="metaSubpath">-</strong></span>
-        </div>
-
-        <!-- 抓取范围三选一：根目录 / 二级域名 / 子目录 -->
-        <div class="scope-section">
-          <div class="section-label">抓取范围选择（支持 根目录 / 二级域名 / 子目录）</div>
-          <div class="scope-grid">
-            <label class="scope-card" data-scope="root">
-              <input type="radio" name="crawlScope" value="root" />
-              <div class="scope-card-head">
-                <span class="scope-title">根目录模式</span>
-                <span class="scope-tag">当前域名 /</span>
+        <div class="config-fields">
+          <div class="target-field">
+            <label class="field-label" for="targetUrl">目标网址</label>
+            <div class="url-row">
+              <div class="url-input-wrap">
+                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg>
+                <input id="targetUrl" type="url" placeholder="https://example.com/docs/" autocomplete="off" spellcheck="false">
               </div>
-              <p class="scope-desc">从当前主机根路径 <code>/</code> 起爬，覆盖该域名下全部栏目与详情页，不跨其他子域名。</p>
-              <div class="scope-rule" id="rulePreviewRoot">规则：输入 URL 后自动预览</div>
-            </label>
+              <button id="btnStart" class="btn btn-primary" type="button">
+                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#player-play"></use></svg>开始抓取
+              </button>
+            </div>
+          </div>
 
-            <label class="scope-card" data-scope="subdomain">
-              <input type="radio" name="crawlScope" value="subdomain" />
-              <div class="scope-card-head">
-                <span class="scope-title">二级域名模式</span>
-                <span class="scope-tag">*.主域名</span>
+          <fieldset class="field-group">
+            <legend class="field-label">抓取范围</legend>
+            <div class="scope-grid">
+              <label class="choice scope-card" data-scope="root">
+                <input type="radio" name="crawlScope" value="root">
+                <span class="choice-title">根目录</span>
+                <span class="choice-desc">当前主机全站</span>
+              </label>
+              <label class="choice scope-card" data-scope="subdomain">
+                <input type="radio" name="crawlScope" value="subdomain">
+                <span class="choice-title">跨子域名</span>
+                <span class="choice-desc">含下属子域名</span>
+              </label>
+              <label class="choice scope-card selected" data-scope="subpath">
+                <input type="radio" name="crawlScope" value="subpath" checked>
+                <span class="choice-title">子目录</span>
+                <span class="choice-desc">仅抓指定路径</span>
+              </label>
+            </div>
+            <div id="customSubpathWrap" class="subpath-field">
+              <label for="customSubpath">路径前缀 <small>可选</small></label>
+              <input id="customSubpath" type="text" placeholder="默认沿用网址路径，如 /docs/" autocomplete="off" spellcheck="false">
+            </div>
+            <details id="urlMetaStrip" class="scope-preview hidden">
+              <summary><svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg>查看匹配规则 <code id="metaHost">—</code></summary>
+              <div class="scope-preview-body">
+                <dl class="scope-meta">
+                  <dt>主域名</dt><dd id="metaRegDomain">—</dd>
+                  <dt>路径前缀</dt><dd id="metaSubpath">—</dd>
+                </dl>
+                <dl class="scope-rules">
+                  <dt>根目录</dt><dd id="rulePreviewRoot"></dd>
+                  <dt>跨子域名</dt><dd id="rulePreviewSubdomain"></dd>
+                  <dt>子目录</dt><dd id="rulePreviewSubpath"></dd>
+                </dl>
               </div>
-              <p class="scope-desc">顺着链接自动抓取同主域名下的所有二级/多级子域名，并可按单域名自动拆分输出文件夹。</p>
-              <div class="scope-rule" id="rulePreviewSubdomain">规则：输入 URL 后自动预览</div>
-            </label>
+            </details>
+          </fieldset>
 
-            <label class="scope-card" data-scope="subpath">
-              <input type="radio" name="crawlScope" value="subpath" checked />
-              <div class="scope-card-head">
-                <span class="scope-title">子目录模式</span>
-                <span class="scope-tag">指定路径前缀</span>
-              </div>
-              <p class="scope-desc">严格限定在目标子目录前缀范围内抓取（例如 <code>/de/community/</code> 或 <code>/docs/</code>）。</p>
-              <div class="scope-rule" id="rulePreviewSubpath">规则：输入 URL 后自动预览</div>
-              <div id="customSubpathWrap" class="custom-subpath-wrap">
-                <input
-                  id="customSubpath"
-                  type="text"
-                  placeholder="可选：手动调整子目录前缀，如 /en/community/"
-                  autocomplete="off"
-                />
-              </div>
-            </label>
+          <div id="cacheStrategySection" class="cache-section">
+            <div class="field-heading">
+              <span class="field-label" id="cacheLabel">缓存策略</span>
+              <span id="cacheDetectBadge" class="cache-badge cache-badge-none"></span>
+            </div>
+            <div class="cache-grid" role="radiogroup" aria-labelledby="cacheLabel">
+              <label class="choice cache-card selected" data-cache-mode="supplement">
+                <input type="radio" name="cacheMode" value="supplement" checked>
+                <span class="choice-title">增量补抓</span>
+                <span class="choice-desc">保留已抓页面，补充新链接</span>
+              </label>
+              <label class="choice cache-card choice-danger" data-cache-mode="clear">
+                <input type="radio" name="cacheMode" value="clear">
+                <span class="choice-title">清空并重抓</span>
+                <span class="choice-desc">清除该域名的缓存和旧报表</span>
+              </label>
+            </div>
+            <a id="btnCacheQuickDownload" class="text-link hidden" href="#" download>下载已有 Excel</a>
           </div>
         </div>
 
-        <!-- 抓取模式与运行参数（默认值读取自 .env） -->
-        <div class="params-grid">
-          <div class="field">
-            <label for="crawlMode">抓取阶段策略</label>
-            <select id="crawlMode">
-              <option value="two_phase">先爬主结构，再顺着爬详细 URL（推荐）</option>
-              <option value="structure_only">仅爬站点主结构（快速探测目录树）</option>
-              <option value="sitemap_only">仅 Sitemap + 主结构入口</option>
-            </select>
+        <details id="advancedSettings" class="advanced">
+          <summary>
+            <strong>高级设置</strong><span id="settingsSummary">2,000 页 · 6 线程</span>
+            <svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg>
+          </summary>
+          <div class="advanced-body">
+            <div class="params-grid">
+              <div class="field"><label for="crawlMode">抓取模式</label>
+                <select id="crawlMode">
+                  <option value="two_phase">先抓主结构，再抓详情</option>
+                  <option value="structure_only">仅抓主结构</option>
+                  <option value="sitemap_only">Sitemap 与主结构入口</option>
+                </select>
+              </div>
+              <div class="field"><label for="structureMaxDepth">主结构深度</label><input id="structureMaxDepth" type="number" min="1" max="6" value="2"></div>
+              <div class="field"><label for="maxDepth">最大抓取深度</label><input id="maxDepth" type="number" min="1" max="15" value="5"></div>
+              <div class="field"><label for="maxPages">最大页数 <small>0 为不限</small></label><input id="maxPages" type="number" min="0" step="100" value="2000"></div>
+              <div class="field"><label for="workers">并发线程</label><input id="workers" type="number" min="1" max="32" value="6"></div>
+              <div class="field"><label for="delay">请求间隔（秒）</label><input id="delay" type="number" min="0" max="10" step="0.05" value="0.2"></div>
+            </div>
+            <div class="switches-row">
+              <label><input id="useSitemap" type="checkbox" checked>自动解析 Sitemap</label>
+              <label><input id="ignoreQuery" type="checkbox">忽略 URL 查询参数</label>
+              <label><input id="respectRobots" type="checkbox">遵守 robots.txt</label>
+              <label><input id="enableAdapters" type="checkbox" checked>启用站点适配器（含华为社区）</label>
+              <label><input id="splitSubdomains" type="checkbox" checked>按子域名拆分输出目录</label>
+            </div>
           </div>
-          <div class="field">
-            <label for="structureMaxDepth">主结构深度</label>
-            <input id="structureMaxDepth" type="number" min="1" max="6" value="2" />
-          </div>
-          <div class="field">
-            <label for="maxDepth">最大抓取深度</label>
-            <input id="maxDepth" type="number" min="1" max="15" value="5" />
-          </div>
-          <div class="field">
-            <label for="maxPages">最大抓取页数 <small>(0=不限)</small></label>
-            <input id="maxPages" type="number" min="0" step="100" value="2000" />
-          </div>
-          <div class="field">
-            <label for="workers">并发线程数</label>
-            <input id="workers" type="number" min="1" max="32" value="6" />
-          </div>
-          <div class="field">
-            <label for="delay">请求延时 (秒)</label>
-            <input id="delay" type="number" min="0" max="10" step="0.05" value="0.2" />
-          </div>
-        </div>
-
-        <div class="switches-row">
-          <label class="checkbox-pill">
-            <input id="useSitemap" type="checkbox" checked />
-            <span>自动发现并解析 Sitemap</span>
-          </label>
-          <label class="checkbox-pill">
-            <input id="ignoreQuery" type="checkbox" />
-            <span>忽略 URL 查询参数 (?a=1)</span>
-          </label>
-          <label class="checkbox-pill">
-            <input id="respectRobots" type="checkbox" />
-            <span>遵守 robots.txt</span>
-          </label>
-          <label class="checkbox-pill">
-            <input id="enableAdapters" type="checkbox" checked />
-            <span>启用站点适配器（含华为社区 API）</span>
-          </label>
-          <label class="checkbox-pill">
-            <input id="splitSubdomains" type="checkbox" checked />
-            <span>多子域按单域名拆分文件夹</span>
-          </label>
-          <label class="checkbox-pill checkbox-danger">
-            <input id="resetProgress" type="checkbox" />
-            <span>清空该域名旧断点重跑</span>
-          </label>
+        </details>
+        <div id="outputFolderPreview" class="output-folder">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"></use></svg>
+          <span>报告路径</span><code id="outputFolderPath">output/&lt;domain&gt;/&lt;domain&gt;_summary.xlsx</code>
         </div>
       </section>
 
-      <!-- 下半区：底部实时进度与结果展示面板 -->
-      <section class="card progress-card" id="liveResultSection">
-        <div class="card-header">
-          <div class="live-title-group">
-            <h2>2. 实时抓取进度与结果</h2>
-            <span id="liveStreamBadge" class="live-pill hidden">● 实时刷新中</span>
-            <span id="adapterBadge" class="adapter-pill hidden"></span>
-            <span id="viewingDomainTag" class="domain-tag hidden"></span>
+      <section class="card monitor-card" aria-labelledby="monitorHeading">
+        <div class="monitor-console">
+          <div class="monitor-header">
+            <div class="card-heading">
+              <svg class="icon monitor-icon" aria-hidden="true"><use href="/static/icons.svg#activity"></use></svg>
+              <h2 id="monitorHeading">运行概览</h2>
+            </div>
+            <div id="globalStatusBadge" class="status-badge status-idle" role="status">
+              <span class="status-dot"></span><span id="globalStatusText">待开始</span>
+            </div>
           </div>
-          <div class="live-controls">
-            <label class="checkbox-pill compact">
-              <input id="autoRefreshResults" type="checkbox" checked />
-              <span>自动刷新结果表</span>
-            </label>
-            <button id="btnManualRefresh" class="btn btn-ghost btn-sm" type="button">手动刷新</button>
+          <div class="progress-reading">
+            <div class="phase-info">
+              <span id="phaseLabelText">等待抓取任务</span>
+              <span id="phaseContextText"></span>
+            </div>
+            <strong id="progressPctText">0%</strong>
           </div>
-        </div>
-
-        <!-- 四阶段流水线进度条 -->
-        <div class="stepper" id="phaseStepper">
-          <div class="step" data-phase="sitemap">
-            <span class="step-num">1</span>
-            <span class="step-text">初始化 &amp; Sitemap</span>
+          <div id="progressTrack" class="progress-track" role="progressbar" aria-label="抓取进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="progressFill" class="progress-fill"></div>
           </div>
-          <div class="step-line"></div>
-          <div class="step" data-phase="structure">
-            <span class="step-num">2</span>
-            <span class="step-text">抓取主结构</span>
-          </div>
-          <div class="step-line"></div>
-          <div class="step" data-phase="detail">
-            <span class="step-num">3</span>
-            <span class="step-text">顺着爬详细 URL</span>
-          </div>
-          <div class="step-line"></div>
-          <div class="step" data-phase="exporting">
-            <span class="step-num">4</span>
-            <span class="step-text">汇总统计 &amp; 导出</span>
+          <ol class="stepper" id="phaseStepper" aria-label="抓取阶段">
+            <li class="step" data-phase="sitemap">Sitemap</li>
+            <li class="step" data-phase="structure">主结构</li>
+            <li class="step" data-phase="detail">详情页</li>
+            <li class="step" data-phase="exporting">导出</li>
+          </ol>
+          <div class="current-url"><span>当前 URL</span><code id="currentUrlText">—</code></div>
+          <div class="task-actions">
+            <button id="btnPauseResume" class="btn btn-warning hidden" type="button"><span id="btnPauseResumeLabel">暂停抓取</span></button>
+            <button id="btnStop" class="btn btn-danger hidden" type="button">停止并导出</button>
+            <button id="btnExportNow" class="btn btn-on-dark hidden" type="button">立即导出</button>
+            <button id="btnReturnToTask" class="btn btn-on-dark hidden" type="button">返回当前任务</button>
           </div>
         </div>
-
-        <!-- 进度条与当前抓取 URL -->
-        <div class="progress-bar-block">
-          <div class="progress-top-meta">
-            <span id="phaseLabelText" class="phase-label">尚未开始任务，请在上方输入 URL 并点击「开始抓取」</span>
-            <span id="progressPctText" class="progress-pct">0%</span>
-          </div>
-          <div class="progress-track">
-            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <div class="current-url-ticker">
-            <span class="ticker-label">当前处理：</span>
-            <code id="currentUrlText">-</code>
-          </div>
-        </div>
-
-        <!-- 6 个实时核心指标卡片 -->
         <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-label">已发现总 URL</div>
-            <div class="kpi-value" id="kpiDiscovered">0</div>
-            <div class="kpi-sub" id="kpiSitemapSub">Sitemap: 0</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">已抓取页面</div>
-            <div class="kpi-value" id="kpiCrawled">0</div>
-            <div class="kpi-sub" id="kpiFailedSub">失败: 0</div>
-          </div>
-          <div class="kpi-card kpi-accent-indigo">
-            <div class="kpi-label">主结构 URL</div>
-            <div class="kpi-value" id="kpiStructure">0</div>
-            <div class="kpi-sub" id="kpiLevelsSub">L1: 0 · L2: 0 · L3: 0</div>
-          </div>
-          <div class="kpi-card kpi-accent-teal">
-            <div class="kpi-label">详细页 URL</div>
-            <div class="kpi-value" id="kpiDetail">0</div>
-            <div class="kpi-sub" id="kpiHostsSub">域名数: 0</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">待抓取队列</div>
-            <div class="kpi-value" id="kpiPending">0</div>
-            <div class="kpi-sub" id="kpiPendingSub">结构: 0 · 详细: 0</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">抓取速度 / 耗时</div>
-            <div class="kpi-value" id="kpiSpeed">0/s</div>
-            <div class="kpi-sub" id="kpiElapsedSub">耗时: 0.0s</div>
-          </div>
-        </div>
-
-        <!-- 底部多标签结果区 -->
-        <div class="tabs-bar">
-          <button class="tab-btn active" data-tab="tree" type="button">站点主结构树</button>
-          <button class="tab-btn" data-tab="urls" type="button">实时 URL 明细 <span id="tabUrlCount" class="tab-badge">0</span></button>
-          <button class="tab-btn" data-tab="logs" type="button">实时运行日志 <span id="tabLogCount" class="tab-badge">0</span></button>
-          <button class="tab-btn" data-tab="files" type="button">单域名导出文件 <span id="tabFileCount" class="tab-badge">0</span></button>
-        </div>
-
-        <!-- Tab 1: 站点主结构树 -->
-        <div class="tab-panel active" id="tab-tree">
-          <div class="panel-toolbar">
-            <div class="panel-hint">展示一级栏目 → 二级栏目 → 三级栏目实时聚合树，点击任意栏目可直接筛选其下属详细 URL。</div>
-            <div class="panel-actions">
-              <button id="btnExpandAll" class="btn btn-ghost btn-sm" type="button">全部展开</button>
-              <button id="btnCollapseAll" class="btn btn-ghost btn-sm" type="button">全部折叠</button>
-            </div>
-          </div>
-          <div id="structureTreeContainer" class="tree-container">
-            <div class="empty-state">开始抓取后，这里将实时呈现站点一级/二级/三级主结构目录树...</div>
-          </div>
-        </div>
-
-        <!-- Tab 2: 实时 URL 明细表 -->
-        <div class="tab-panel" id="tab-urls">
-          <div class="filter-bar">
-            <input id="filterSearch" type="text" placeholder="搜索 URL / 标题 / 模板..." />
-            <select id="filterPhase">
-              <option value="">全部阶段</option>
-              <option value="structure">主结构 (structure)</option>
-              <option value="detail">详细页 (detail)</option>
-            </select>
-            <select id="filterPageType">
-              <option value="">全部页面类型</option>
-              <option value="home">首页 (home)</option>
-              <option value="section">栏目页 (section)</option>
-              <option value="list">列表页 (list)</option>
-              <option value="detail">详情页 (detail)</option>
-              <option value="forum">版块 (forum)</option>
-              <option value="gallery">图库 (gallery)</option>
-              <option value="subforum">子版块 (subforum)</option>
-              <option value="topic">帖子 (topic)</option>
-              <option value="static">静态页 (static)</option>
-            </select>
-            <input id="filterL1" type="text" placeholder="一级栏目筛选..." class="filter-sm" />
-            <button id="btnFilterClear" class="btn btn-ghost btn-sm" type="button">重置筛选</button>
-          </div>
-
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th style="width: 82px;">阶段</th>
-                  <th style="width: 90px;">类型</th>
-                  <th style="width: 185px;">栏目层级 (L1 / L2 / L3)</th>
-                  <th>URL 与页面标题</th>
-                  <th style="width: 72px;">状态</th>
-                  <th style="width: 60px;">深度</th>
-                  <th style="width: 130px;">来源</th>
-                </tr>
-              </thead>
-              <tbody id="urlsTableBody">
-                <tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="pagination-bar">
-            <span id="paginationInfo">共 0 条</span>
-            <div class="pagination-btns">
-              <button id="btnPrevPage" class="btn btn-ghost btn-sm" type="button" disabled>上一页</button>
-              <span id="pageIndicator">第 1 / 1 页</span>
-              <button id="btnNextPage" class="btn btn-ghost btn-sm" type="button" disabled>下一页</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Tab 3: 实时运行日志 -->
-        <div class="tab-panel" id="tab-logs">
-          <div class="panel-toolbar">
-            <div class="panel-hint">实时输出 Sitemap 解析、主结构发现、详细抓取、暂停/恢复与报告导出日志。</div>
-            <label class="checkbox-pill compact">
-              <input id="autoScrollLog" type="checkbox" checked />
-              <span>自动滚动到底部</span>
-            </label>
-          </div>
-          <div id="logConsole" class="log-console">
-            <div class="log-line log-INFO"><span class="log-ts">--:--:--</span> 等待任务启动...</div>
-          </div>
-        </div>
-
-        <!-- Tab 4: 单域名导出文件 -->
-        <div class="tab-panel" id="tab-files">
-          <div class="export-dir-banner">
-            <div>
-              <div class="export-dir-label">单域名输出目录路径</div>
-              <code id="exportDirFullPath">-</code>
-            </div>
-            <div id="splitDomainsNotice" class="split-notice hidden"></div>
-          </div>
-          <div id="filesGrid" class="files-grid">
-            <div class="empty-state">任务暂停、手动导出或完成后，这里将显示 summary.xlsx / summary.csv / urls.csv / urls.txt / summary.json / site_urls.db 下载列表。</div>
-          </div>
+          <div class="kpi kpi-key"><span>已发现 URL</span><strong id="kpiDiscovered">0</strong><small id="kpiSitemapSub">Sitemap 0</small></div>
+          <div class="kpi kpi-key"><span>成功抓取</span><strong id="kpiCrawled">0</strong><small id="kpiFailedSub">失败 0</small></div>
+          <div class="kpi"><span>主结构 URL</span><strong id="kpiStructure">0</strong><small id="kpiLevelsSub">L1 0 · L2 0 · L3 0</small></div>
+          <div class="kpi"><span>详情页 URL</span><strong id="kpiDetail">0</strong><small id="kpiHostsSub">域名 0</small></div>
+          <div class="kpi"><span>待抓队列</span><strong id="kpiPending">0</strong><small id="kpiPendingSub">结构 0 · 详情 0</small></div>
+          <div class="kpi"><span>抓取速度</span><strong id="kpiSpeed">0/s</strong><small id="kpiElapsedSub">耗时 0.0s</small></div>
         </div>
       </section>
-    </main>
-  </div>
+    </div>
 
-  <script src="/static/app.js"></script>
+    <section class="card results-card" id="liveResultSection" aria-labelledby="resultsHeading">
+      <div class="results-header">
+        <div class="card-heading">
+          <span class="heading-icon"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#sitemap"></use></svg></span>
+          <h2 id="resultsHeading">抓取结果</h2>
+          <span id="viewingDomainTag" class="domain-tag hidden"></span>
+          <span id="adapterBadge" class="adapter-pill hidden"></span>
+          <span id="liveStreamBadge" class="live-pill hidden">实时更新中</span>
+        </div>
+        <div class="live-controls">
+          <label class="check-label"><input id="autoRefreshResults" type="checkbox" checked>自动刷新</label>
+          <button id="btnManualRefresh" class="btn btn-secondary btn-sm" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#reload"></use></svg>手动刷新</button>
+        </div>
+      </div>
+
+      <div id="historyActionBar" class="history-action-bar hidden">
+        <div><strong id="historyActionTitle">历史站点</strong><span id="historyActionDesc"></span></div>
+        <div class="action-group">
+          <button id="btnHistorySupplement" class="btn btn-secondary btn-sm" type="button">增量补抓</button>
+          <button id="btnHistoryClearRecrawl" class="btn btn-danger btn-sm" type="button">清空缓存并重抓</button>
+          <button id="btnHistoryRegenExcel" class="btn btn-secondary btn-sm" type="button">重新生成 Excel</button>
+        </div>
+      </div>
+      <div id="resultDownloadBanner" class="result-download-banner hidden">
+        <span class="file-icon"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#file-spreadsheet"></use></svg></span>
+        <div class="result-download-text"><strong id="resultDownloadTitle">Excel 汇总报告</strong><span id="resultDownloadMeta"></span></div>
+        <div class="action-group">
+          <a id="btnDownloadXlsx" class="btn btn-primary btn-sm" href="#" download><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span id="btnDownloadXlsxLabel">下载 Excel</span></a>
+          <a id="btnDownloadCsv" class="btn btn-secondary btn-sm hidden" href="#" download>下载 CSV</a>
+          <button id="btnJumpToFiles" class="btn btn-ghost btn-sm" type="button">全部文件</button>
+        </div>
+      </div>
+
+      <div class="tabs-bar" role="tablist" aria-label="抓取结果视图">
+        <button id="view-tree" class="tab-btn active" data-tab="tree" role="tab" aria-selected="true" aria-controls="tab-tree" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#sitemap"></use></svg>结构树</button>
+        <button id="view-urls" class="tab-btn" data-tab="urls" role="tab" aria-selected="false" aria-controls="tab-urls" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"></use></svg>URL 明细 <span id="tabUrlCount" class="tab-badge">0</span></button>
+        <button id="view-logs" class="tab-btn" data-tab="logs" role="tab" aria-selected="false" aria-controls="tab-logs" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#terminal-2"></use></svg>运行日志 <span id="tabLogCount" class="tab-badge">0</span></button>
+        <button id="view-files" class="tab-btn" data-tab="files" role="tab" aria-selected="false" aria-controls="tab-files" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#files"></use></svg>导出文件 <span id="tabFileCount" class="tab-badge">0</span></button>
+      </div>
+
+      <div class="tab-panel active" id="tab-tree" role="tabpanel" aria-labelledby="view-tree">
+        <div class="panel-toolbar">
+          <span class="panel-hint">展开栏目查看下级结构，点击「查看明细」筛选 URL。</span>
+          <div class="action-group">
+            <button id="btnExpandAll" class="btn btn-secondary btn-sm" type="button">全部展开</button>
+            <button id="btnCollapseAll" class="btn btn-secondary btn-sm" type="button">全部折叠</button>
+          </div>
+        </div>
+        <div id="structureTreeContainer" class="tree-container"><div class="empty-state">开始抓取或选择历史站点后，可查看栏目结构。</div></div>
+      </div>
+
+      <div class="tab-panel" id="tab-urls" role="tabpanel" aria-labelledby="view-urls" hidden>
+        <div class="filter-bar">
+          <input id="filterSearch" type="search" aria-label="搜索 URL、标题或模板" placeholder="搜索 URL、标题或模板">
+          <select id="filterPhase" aria-label="筛选抓取阶段"><option value="">全部阶段</option><option value="structure">主结构</option><option value="detail">详情页</option></select>
+          <select id="filterPageType" aria-label="筛选页面类型">
+            <option value="">全部页面类型</option><option value="home">首页</option><option value="section">栏目页</option><option value="list">列表页</option><option value="detail">详情页</option><option value="forum">版块</option><option value="gallery">图库</option><option value="subforum">子版块</option><option value="topic">帖子</option><option value="static">静态页</option>
+          </select>
+          <input id="filterL1" type="text" aria-label="筛选一级栏目" placeholder="一级栏目">
+          <button id="btnFilterClear" class="btn btn-ghost btn-sm" type="button">重置筛选</button>
+        </div>
+        <div class="table-wrap" role="region" aria-label="URL 明细，可横向滚动" tabindex="0">
+          <table class="data-table">
+            <thead><tr><th scope="col">URL 与标题</th><th scope="col">状态</th><th scope="col">阶段</th><th scope="col">类型</th><th scope="col">栏目层级</th><th scope="col">深度</th><th scope="col">来源</th></tr></thead>
+            <tbody id="urlsTableBody"><tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pagination-bar">
+          <span id="paginationInfo">共 0 条</span>
+          <div class="action-group"><button id="btnPrevPage" class="btn btn-secondary btn-sm" type="button" disabled>上一页</button><span id="pageIndicator">第 1 / 1 页</span><button id="btnNextPage" class="btn btn-secondary btn-sm" type="button" disabled>下一页</button></div>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-logs" role="tabpanel" aria-labelledby="view-logs" hidden>
+        <div class="panel-toolbar"><span id="logHint" class="panel-hint">按时间查看抓取、暂停和导出事件。</span><label class="check-label"><input id="autoScrollLog" type="checkbox" checked>自动滚动</label></div>
+        <div id="logConsole" class="log-console" tabindex="0" aria-label="抓取日志"><div class="log-line log-INFO">等待任务启动…</div></div>
+      </div>
+
+      <div class="tab-panel" id="tab-files" role="tabpanel" aria-labelledby="view-files" hidden>
+        <div class="export-dir"><span>输出目录</span><code id="exportDirFullPath">—</code><span id="splitDomainsNotice" class="split-notice hidden"></span></div>
+        <div id="filesGrid" class="files-grid"><div class="empty-state">任务暂停、完成或手动导出后，可在这里下载文件。</div></div>
+      </div>
+    </section>
+  </main>
 </body>
 </html>

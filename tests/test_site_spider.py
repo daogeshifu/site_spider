@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from site_spider.config import AppConfig, load_config
+from site_spider.exporter import build_summary_xlsx_name
 from site_spider.models import CrawlRequest
 from site_spider.parser import parse_html_page, parse_robots_txt, parse_sitemap_bytes
 from site_spider.scope import ScopePolicy, classify_url, extract_registrable_domain
@@ -23,6 +24,7 @@ class MockSiteHandler(BaseHTTPRequestHandler):
     """Local multi-level mock site with robots.txt, sitemap, main nav, subdirs, and detail pages."""
 
     slow_delay = 0.03
+    extra_blog_post = False
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -100,11 +102,12 @@ class MockSiteHandler(BaseHTTPRequestHandler):
                   <a href="/blog/life/post-201.html">Life Post 201</a>
                 </body></html>
             """,
-            "/blog/tech/": """
+            "/blog/tech/": f"""
                 <html><head><title>Tech Blog</title></head><body>
                   <a href="/blog/tech/post-101.html">Post 101</a>
                   <a href="/blog/tech/post-102.html">Post 102</a>
                   <a href="/blog/tech/post-103.html">Post 103</a>
+                  {'<a href="/blog/tech/post-999.html">New Post 999</a>' if self.extra_blog_post else ''}
                 </body></html>
             """,
             "/blog/life/": """
@@ -211,6 +214,20 @@ class TestScopeAndParser(unittest.TestCase):
         cfg = load_config()
         self.assertGreater(cfg.app_port, 0)
         self.assertIn(cfg.default_scope, ("root", "subdomain", "subpath"))
+
+    def test_xlsx_filename_format(self):
+        self.assertEqual(
+            build_summary_xlsx_name("consumer.huawei.com", "https://consumer.huawei.com/de/community/", "subpath"),
+            "consumer.huawei.com_de_community_summary.xlsx",
+        )
+        self.assertEqual(
+            build_summary_xlsx_name("consumer.huawei.com", "https://consumer.huawei.com/de/community/", "root"),
+            "consumer.huawei.com_summary.xlsx",
+        )
+        self.assertEqual(
+            build_summary_xlsx_name("huawei.com", "https://consumer.huawei.com/de/community/", "subdomain"),
+            "huawei.com_summary.xlsx",
+        )
 
 
 class TestEndToEndServerAndPauseResume(unittest.TestCase):
@@ -376,6 +393,119 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                 self.assertIn("snapshot", sse_events)
                 self.assertIn("logs_init", sse_events)
             finally:
+                web_srv.shutdown()
+                web_srv.server_close()
+
+    def test_cache_supplement_vs_clear_and_charted_xlsx(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(
+                app_host="127.0.0.1",
+                app_port=0,
+                output_dir=Path(tmpdir),
+                default_delay=0.01,
+                default_workers=2,
+            )
+            mgr = TaskManager(cfg)
+            web_srv = create_server(cfg, mgr)
+            web_port = web_srv.server_address[1]
+            threading.Thread(target=web_srv.serve_forever, daemon=True).start()
+            web_base = f"http://127.0.0.1:{web_port}"
+            target_blog = f"http://127.0.0.1:{self.mock_port}/blog/"
+            expected_xlsx = f"127.0.0.1_{self.mock_port}_blog_summary.xlsx"
+            domain_dir = Path(tmpdir) / f"127.0.0.1_{self.mock_port}"
+
+            def wait_done(tid: str) -> dict:
+                for _ in range(100):
+                    st = self._http_json(web_base, f"/api/tasks/{tid}/status")["task"]
+                    if st["status"] == "completed":
+                        return st
+                    time.sleep(0.08)
+                self.fail(f"Task {tid} timed out")
+
+            MockSiteHandler.extra_blog_post = False
+            try:
+                # 1. Initial crawl -> builds cache & <domain_url>_summary.xlsx
+                r1 = self._http_json(
+                    web_base,
+                    "/api/tasks/start",
+                    method="POST",
+                    payload={"url": target_blog, "scope": "subpath", "delay": 0.01, "cache_mode": "supplement"},
+                )
+                t1 = wait_done(r1["task"]["task_id"])
+                self.assertEqual(t1["xlsx_filename"], expected_xlsx)
+                base_count = t1["discovered_urls"]
+                self.assertGreaterEqual(base_count, 6)
+
+                # Verify preview detects existing cache!
+                prev = self._http_json(
+                    web_base,
+                    "/api/preview-scope",
+                    method="POST",
+                    payload={"url": target_blog, "scope": "subpath"},
+                )["preview"]
+                self.assertTrue(prev["cache_info"]["exists"])
+                self.assertEqual(prev["cache_info"]["discovered_urls"], base_count)
+                self.assertEqual(prev["xlsx_filename"], expected_xlsx)
+
+                # 2. Publish a NEW article on the mock server and run SUPPLEMENT mode
+                MockSiteHandler.extra_blog_post = True
+                r2 = self._http_json(
+                    web_base,
+                    "/api/tasks/start",
+                    method="POST",
+                    payload={"url": target_blog, "scope": "subpath", "delay": 0.01, "cache_mode": "supplement"},
+                )
+                t2 = wait_done(r2["task"]["task_id"])
+                self.assertEqual(t2["cache_mode"], "supplement")
+                self.assertEqual(t2["cached_before_urls"], base_count)
+                self.assertGreaterEqual(t2["newly_added_urls"], 1)
+                self.assertEqual(t2["discovered_urls"], base_count + 1)
+
+                urls_after_sup = [
+                    u["url"] for u in self._http_json(web_base, f"/api/tasks/{t2['task_id']}/urls?page_size=100")["items"]
+                ]
+                self.assertTrue(any("post-999.html" in u for u in urls_after_sup))
+
+                # Verify styled + charted Excel workbook if openpyxl is installed
+                xlsx_path = domain_dir / expected_xlsx
+                try:
+                    from openpyxl import load_workbook
+
+                    self.assertTrue(xlsx_path.exists(), f"Missing {xlsx_path}")
+                    wb = load_workbook(xlsx_path)
+                    self.assertEqual(wb.sheetnames, ["概览仪表盘", "栏目结构汇总", "URL明细"])
+                    ws_dash = wb["概览仪表盘"]
+                    self.assertEqual(len(ws_dash._charts), 3, "Expected Doughnut + Stacked Bar + Column charts")
+                    self.assertEqual(wb["URL明细"].max_row - 1, base_count + 1)
+                except ImportError:
+                    pass
+
+                # 3. Verify regenerate-summary API works directly from cache
+                regen = self._http_json(
+                    web_base,
+                    f"/api/domains/127.0.0.1_{self.mock_port}/regenerate-summary",
+                    method="POST",
+                )
+                self.assertTrue(regen["ok"])
+
+                # 4. Remove the extra post and run CLEAR cache mode -> wipes old cache completely
+                MockSiteHandler.extra_blog_post = False
+                r3 = self._http_json(
+                    web_base,
+                    "/api/tasks/start",
+                    method="POST",
+                    payload={"url": target_blog, "scope": "subpath", "delay": 0.01, "cache_mode": "clear"},
+                )
+                t3 = wait_done(r3["task"]["task_id"])
+                self.assertEqual(t3["cache_mode"], "clear")
+                self.assertEqual(t3["cached_before_urls"], 0)
+                self.assertEqual(t3["discovered_urls"], base_count)
+                urls_after_clear = [
+                    u["url"] for u in self._http_json(web_base, f"/api/tasks/{t3['task_id']}/urls?page_size=100")["items"]
+                ]
+                self.assertFalse(any("post-999.html" in u for u in urls_after_clear))
+            finally:
+                MockSiteHandler.extra_blog_post = False
                 web_srv.shutdown()
                 web_srv.server_close()
 

@@ -80,7 +80,8 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         enable_site_adapters=not args.no_adapters if args.no_adapters else cfg.enable_site_adapters,
         split_subdomain_output=cfg.split_subdomain_output,
         export_xlsx=cfg.export_xlsx,
-        reset_progress=args.reset,
+        cache_mode="clear" if args.reset else args.cache_mode,
+        reset_progress=args.reset or (args.cache_mode == "clear"),
     )
 
     def _on_event(ev_type: str, data: dict) -> None:
@@ -143,7 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_crawl.add_argument("--respect-robots", action="store_true", help="严格遵守 robots.txt")
     p_crawl.add_argument("--ignore-query", action="store_true", help="忽略 URL 查询参数")
     p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")
-    p_crawl.add_argument("--reset", action="store_true", help="清空当前域名历史断点重新抓取")
+    p_crawl.add_argument(
+        "--cache-mode",
+        choices=["supplement", "clear"],
+        default="supplement",
+        help="缓存策略: supplement(基于缓存补充抓取并生成新汇总表, 默认) | clear(清除缓存重新抓取)",
+    )
+    p_crawl.add_argument("--reset", action="store_true", help="等同于 --cache-mode clear，清空当前域名历史缓存重抓")
     return parser
 
 

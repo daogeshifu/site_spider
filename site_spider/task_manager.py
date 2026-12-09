@@ -11,8 +11,40 @@ from typing import Any
 
 from .config import AppConfig
 from .crawler import SiteCrawler
+from .exporter import export_store
 from .models import CrawlRequest
 from .storage import SiteUrlStore
+
+
+def _collect_domain_files(d_dir: Path) -> list[dict[str, Any]]:
+    """List export files in a single-domain folder with *_summary.xlsx prioritized first."""
+    files: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # Any *_summary.xlsx or summary.xlsx sorted newest first
+    xlsx_candidates = sorted(
+        [p for p in d_dir.iterdir() if p.is_file() and p.name.endswith("summary.xlsx")],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for fp in xlsx_candidates:
+        seen.add(fp.name)
+        files.append({"name": fp.name, "size_bytes": fp.stat().st_size})
+
+    for fname in (
+        "summary.csv",
+        "urls.csv",
+        "urls.txt",
+        "summary.json",
+        "structure_tree.json",
+        "site_urls.db",
+        "crawl.log",
+    ):
+        fp = d_dir / fname
+        if fp.is_file() and fname not in seen:
+            seen.add(fname)
+            files.append({"name": fname, "size_bytes": fp.stat().st_size})
+    return files
 
 
 class TaskManager:
@@ -137,26 +169,103 @@ class TaskManager:
                 except Exception:
                     pass
 
-            for fname in (
-                "summary.xlsx",
-                "summary.csv",
-                "urls.csv",
-                "urls.txt",
-                "summary.json",
-                "structure_tree.json",
-                "site_urls.db",
-                "crawl.log",
-            ):
-                fpath = child / fname
-                if fpath.exists():
-                    info["files"].append(
-                        {
-                            "name": fname,
-                            "size_bytes": fpath.stat().st_size,
-                        }
-                    )
+            info["files"] = _collect_domain_files(child)
             domains.append(info)
         return domains
+
+    def inspect_domain_cache(self, domain: str) -> dict[str, Any]:
+        """Inspect whether a domain folder already has cached crawl data without creating files."""
+        empty: dict[str, Any] = {
+            "exists": False,
+            "domain": domain,
+            "discovered_urls": 0,
+            "crawled_pages": 0,
+            "failed_pages": 0,
+            "structure_urls": 0,
+            "detail_urls": 0,
+            "pending_structure": 0,
+            "pending_detail": 0,
+            "last_status": "",
+            "last_finished_at": "",
+            "last_entry_url": "",
+            "last_scope": "",
+            "xlsx_files": [],
+        }
+        if not domain or "/" in domain or "\\" in domain or ".." in domain:
+            return empty
+        d_dir = (self.app_config.output_dir / domain).resolve()
+        db_path = d_dir / "site_urls.db"
+        if not db_path.is_file():
+            return empty
+
+        active = self.get_task()
+        if active and active.output_dir.resolve() == d_dir:
+            stats = active.store.get_stats()
+            meta = active.store.get_all_meta()
+        else:
+            store = SiteUrlStore(db_path)
+            try:
+                stats = store.get_stats()
+                meta = store.get_all_meta()
+            finally:
+                store.close()
+
+        if stats.get("discovered_urls", 0) <= 0:
+            return empty
+
+        files = _collect_domain_files(d_dir)
+        xlsx_files = [f["name"] for f in files if f["name"].endswith("summary.xlsx")]
+        return {
+            "exists": True,
+            "domain": domain,
+            "discovered_urls": stats["discovered_urls"],
+            "crawled_pages": stats["crawled_pages"],
+            "failed_pages": stats["failed_pages"],
+            "structure_urls": stats["structure_urls"],
+            "detail_urls": stats["detail_urls"],
+            "pending_structure": stats["pending_structure"],
+            "pending_detail": stats["pending_detail"],
+            "last_status": str(meta.get("last_status") or ""),
+            "last_finished_at": str(meta.get("last_finished_at") or ""),
+            "last_entry_url": str(meta.get("entry_url") or ""),
+            "last_scope": str(meta.get("scope") or ""),
+            "xlsx_files": xlsx_files,
+        }
+
+    def regenerate_domain_summary(self, domain: str) -> dict[str, Any]:
+        """Re-export all summary reports (including styled+charted <domain>_summary.xlsx) from cached DB."""
+        d_dir = self._safe_domain_dir(domain)
+        db_path = d_dir / "site_urls.db"
+        if not db_path.is_file():
+            raise FileNotFoundError(f"未找到缓存数据库: {db_path}")
+
+        active = self.get_task()
+        if active and active.output_dir.resolve() == d_dir:
+            return active.export_snapshot(reason="manual_regenerate")
+
+        store = SiteUrlStore(db_path)
+        try:
+            meta = store.get_all_meta()
+            entry_url = str(meta.get("entry_url") or f"https://{domain}/")
+            scope = str(meta.get("scope") or "root")
+            res = export_store(
+                store=store,
+                primary_output_dir=d_dir,
+                base_output_root=self.app_config.output_dir,
+                site_label=domain,
+                entry_url=entry_url,
+                extra_meta={
+                    "scope": scope,
+                    "scope_description": str(meta.get("scope_description") or scope),
+                    "cache_mode": "supplement",
+                    "export_reason": "regenerate_from_cache",
+                },
+                export_xlsx=self.app_config.export_xlsx,
+                split_subdomains=(scope == "subdomain" and self.app_config.split_subdomain_output),
+            )
+            return res
+        finally:
+            store.close()
 
     def _safe_domain_dir(self, domain: str) -> Path:
         if not domain or "/" in domain or "\\" in domain or ".." in domain:
@@ -172,14 +281,7 @@ class TaskManager:
         d_dir = self._safe_domain_dir(domain)
         db_path = d_dir / "site_urls.db"
         summary_path = d_dir / "summary.json"
-        files = []
-        for fname in (
-            "summary.xlsx", "summary.csv", "urls.csv", "urls.txt",
-            "summary.json", "structure_tree.json", "site_urls.db", "crawl.log",
-        ):
-            fp = d_dir / fname
-            if fp.exists():
-                files.append({"name": fname, "size_bytes": fp.stat().st_size})
+        files = _collect_domain_files(d_dir)
 
         summary_data: dict[str, Any] = {}
         if summary_path.exists():
