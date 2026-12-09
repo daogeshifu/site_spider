@@ -1,134 +1,189 @@
-# Site Spider · 通用站点 URL 结构爬虫
+<div align="center">
 
-基于原有华为消费者社区专项爬虫脚本（`fetch_huawei_community_urls.py` & `generate_site_summary.py`）抽象升级而成的**通用站点 URL 结构爬虫项目**。
+# Site Spider
 
-支持在 Web HTML 界面输入任意站点 URL，先自动探测 Sitemap 与**站点主结构（导航、一级/二级/三级目录）**，再顺着主结构递归抓取所有**详细 URL**；底部通过 SSE 实时刷新进度、结构树、URL 明细与运行日志；支持**中途暂停 / 断点继续 / 停止并导出**；所有结果统一输出至**单域名对应的独立文件夹**。
+**轻量、零强依赖的通用站点 URL 结构爬虫**
 
----
+先探 Sitemap 与导航主结构，再沿分支并发抓取详情页；内置实时 Web 工作台、断点续传、增量缓存与单域名可视化报表导出。
 
-## 核心特性
+![Python](https://img.shields.io/badge/Python-3.9%2B-2563EB?style=flat-square&logo=python&logoColor=white)
+![Core](https://img.shields.io/badge/Core-Zero%20Dependencies-0D9488?style=flat-square)
+![Interface](https://img.shields.io/badge/Interface-Web%20UI%20%2B%20CLI-4F46E5?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v1.0.0-334155?style=flat-square)
 
-1. **两阶段爬取架构**：
-   - **阶段 0（入口探测 & Sitemap）**：自动识别跳转主机、读取 `robots.txt` 与递归解析 XML / `.xml.gz` Sitemap。
-   - **阶段 1（先爬主结构）**：优先提取 `<nav>` / `<header>` / 栏目导航与浅层目录页，实时构建 `一级栏目 → 二级栏目 → 三级栏目` 主结构树。
-   - **阶段 2（再爬详细 URL）**：顺着主结构各分支并发抓取列表分页与内容详情 URL，自动提取泛化 URL 结构模板（如 `/details/topicId-{id}/`、`/blog/{year}/{slug}.html`）。
-   - **内置站点适配器扩展**：自动识别 `consumer.huawei.com/<site>/community/`，无缝复用原脚本的 SGW API 能力，其余站点全部走通用引擎。
-2. **三种抓取范围可选**（输入 URL 后界面实时预览匹配规则与输出路径）：
-   - **根目录模式 (`root`)**：从当前主机根路径 `/` 起爬整站，不跨其他子域名。
-   - **二级域名模式 (`subdomain`)**：自动覆盖同主域及其所有二级/多级子域名（`*.example.com`），并支持按单个子域名自动拆分输出文件夹。
-   - **子目录模式 (`subpath`)**：严格限制在当前（或自定义）子目录路径前缀下（如 `/de/community/`）。
-3. **中途暂停 / 恢复 / 断点续传**：
-   - 抓取中可随时点击 **「暂停抓取」**，在途请求安全落盘并立即导出当前阶段快照报表；
-   - 点击 **「继续抓取」** 从 SQLite 持久化队列无缝续跑；
-   - 点击 **「停止并导出」** 立即结束并输出全量报表。
-4. **已爬取站点缓存策略选择**：
-   - 输入任意已爬取过的域名时自动检测历史缓存并展示缓存数量，可选择：
-     - **基于缓存补充抓取并生成新汇总表格 (`supplement`)**：保留历史缓存 URL，跳过已抓详情页，自动续跑队列、重试失败页、重扫入口与 Sitemap 发现新增链接，并合并生成全新的 `<域名/url>_summary.xlsx`；
-     - **清除缓存重新抓取 (`clear`)**：彻底清空该域名历史数据库与旧报表，从零完整重爬。
-   - 在历史域名查看界面也支持一键「基于缓存补充抓取」「清除缓存重新抓取」或「重新生成带图表 Excel」。
-5. **单域名文件夹独立导出（带图表美化 Excel）**：
-   - 自动输出到 `output/<domain>/`（如 `output/consumer.huawei.com/`）：
-     - `<域名/url>_summary.xlsx`：三 Sheet 视觉优化 Excel 报告（`概览仪表盘` 含 5 项 KPI 卡片 + 环形图/水平堆积条形图/垂直柱状图、`栏目结构汇总`、`URL明细` 含状态标签与超链接）
-     - `summary.csv`：全站概览 + 一/二/三级栏目汇总 + URL 明细（UTF-8-SIG）
-     - `urls.csv`：全量结构化 URL 明细
-     - `urls.txt`：去重纯文本 URL 列表
-     - `summary.json` & `structure_tree.json`：统计与树形结构 JSON
-     - `site_urls.db`：SQLite 数据库（支持断点续传与补充抓取）
-     - `crawl.log`：完整运行日志
-6. **零强依赖启动**：核心 Web 服务、爬虫、HTML/XML 解析、SQLite 存储与 `.env` 加载均基于 Python 3.9+ 标准库实现；安装 `openpyxl` 后自动启用带图表的 `<域名/url>_summary.xlsx` 导出。
+[核心能力](#核心能力) · [抓取策略](#抓取流程与策略) · [快速开始](#快速开始) · [使用指南](#使用指南) · [输出产物](#输出产物) · [项目结构](#项目结构)
+
+</div>
 
 ---
 
-## Python 目录结构
+## 核心能力
 
-```text
-site_spider/
-├── .env                          # 实际生效环境配置（开箱即用）
-├── .env.example                  # 环境配置模板与字段说明
-├── requirements.txt              # 可选增强依赖（openpyxl）
-├── run.py                        # 统一启动入口（默认启动 Web 界面，也支持 CLI）
-├── output/                       # 抓取输出根目录（自动按单域名建文件夹）
-│   └── <domain>/                 # 如 output/example.com/
-│       ├── site_urls.db          # SQLite 数据库与断点队列
-│       ├── summary.xlsx          # 多 Sheet Excel 汇总与明细
-│       ├── summary.csv           # 汇总 + 明细 CSV
-│       ├── urls.csv              # URL 明细 CSV
-│       ├── urls.txt              # 纯文本去重 URL
-│       ├── summary.json          # 汇总统计 JSON
-│       ├── structure_tree.json   # 主结构目录树 JSON
-│       └── crawl.log             # 运行日志
-└── site_spider/                  # 核心 Python 包
-    ├── __init__.py
-    ├── config.py                 # .env 配置文件加载与 AppConfig
-    ├── models.py                 # 请求参数、日志与实时状态快照模型
-    ├── scope.py                  # URL 规范化、根目录/二级域名/子目录范围判定、层级与模板提取
-    ├── http_client.py            # 弹性 HTTP 客户端（重试、退避、gzip、代理、可中断暂停休眠）
-    ├── parser.py                 # HTML 导航/链接提取、robots.txt 与递归 Sitemap 解析
-    ├── storage.py                # 线程安全 SQLite 存储、持久化队列与实时结构树查询
-    ├── crawler.py                # 两阶段可暂停通用爬虫核心引擎
-    ├── exporter.py               # 单域名文件夹多格式报告导出器
-    ├── task_manager.py           # 任务调度、SSE 实时广播与历史单域名目录管理
-    ├── adapters/                 # 站点特化适配器插件目录
-    │   ├── __init__.py
-    │   └── huawei_community.py   # 华为消费者社区 SGW API 适配器
-    └── web/                      # Web 服务与入口 HTML 界面
-        ├── __init__.py
-        ├── server.py             # 多线程 HTTP / REST API / SSE 实时推送服务
-        ├── templates/
-        │   └── index.html        # 入口 HTML 界面
-        └── static/
-            ├── style.css         # 界面样式
-            └── app.js            # 前端实时刷新、暂停控制、结构树与筛选逻辑
+- **两阶段结构化爬取**：优先解析 `robots.txt` / Sitemap 与站内导航构建 `L1 → L2 → L3` 主结构树，再沿分支并发抓取分页与详情页，自动归纳泛化 URL 模板（如 `/blog/{year}/{slug}.html`）。
+- **实时 Web 控制台**：基于 SSE 实时推送进度、目录结构树、URL 明细与运行日志，随时支持 **暂停抓取 / 断点续传 / 停止并导出**。
+- **增量缓存与重抓**：自动识别历史站点缓存，支持 **基于缓存补充抓取 (`supplement`)** 跳过已抓页并合并生成新汇总表，或 **清空重抓 (`clear`)**。
+- **可视化多格式报表**：按单域名独立目录输出，内置含仪表盘与图表的 3-Sheet Excel、CSV、TXT、JSON 及 SQLite 持久化数据库。
+- **零强依赖 & 可扩展**：Web 服务、爬虫引擎、解析器与存储完全基于 Python 3.9+ 标准库运行；内置站点适配器机制（如自动识别 `consumer.huawei.com/<site>/community/` 调用 SGW API 补全）。
+
+---
+
+## 抓取流程与策略
+
+```mermaid
+flowchart LR
+    P0["Phase 0 · 入口探测与 Sitemap"] --> P1["Phase 1 · 导航主结构 L1-L3"]
+    P1 --> P2["Phase 2 · 并发详情与模板归纳"]
+    P2 --> OUT["SQLite 持久化 & 单域名报表导出"]
 ```
 
+### 抓取范围 (`scope`)
+
+| 模式 | 参数值 | 抓取边界 | 输出行为 |
+| :--- | :--- | :--- | :--- |
+| **根目录** | `root` | 当前主机根路径 `/` 起抓整站，不跨子域名 | 输出至 `output/<host>/` |
+| **跨子域名** | `subdomain` | 覆盖同主域及全部二级/多级子域名（`*.example.com`） | 支持按子域名自动拆分独立文件夹 |
+| **子目录** | `subpath` | 严格限定在入口或自定义路径前缀下（如 `/docs/`） | 仅保留该路径前缀内 URL 与结构 |
+
+### 运行模式与缓存策略
+
+- **抓取模式 (`--mode`)**：`two_phase`（先主结构再详细，默认）｜`structure_only`（仅抓主结构）｜`sitemap_only`（Sitemap + 主结构）
+- **缓存策略 (`--cache-mode`)**：`supplement`（保留历史缓存、续跑队列、重扫新增并重建汇总表，默认）｜`clear`（清空历史库与旧报表，从零重抓）
+
 ---
 
-## 快速启动
+## 快速开始
 
-### 1. 配置 `.env`（可选）
-
-可复制 `.env.example` 为 `.env` 按需修改端口、默认范围、并发线程数、代理、输出目录等配置（直接运行 `./desploy.sh start` 时若不存在 `.env` 会自动从 `.env.example` 生成）。
-
-### 2. 安装可选依赖（用于导出 `.xlsx`）
+### 1. 安装可选依赖（用于导出带图表 Excel）
 
 ```bash
 python3 -m pip install -r requirements.txt
 ```
 
-> 若暂不安装，核心 Web 界面、爬虫与 `summary.csv / urls.csv / urls.txt / summary.json` 导出仍可零依赖直接运行。
+> [!TIP]
+> 核心爬虫、Web 工作台及 CSV / TXT / JSON 导出完全基于 **Python 3.9+ 标准库**，不安装任何第三方依赖也可直接启动。安装 `openpyxl` 后自动启用带图表的 Excel 导出。
 
-### 3. 启动 Web HTML 界面
-
-方式一：使用部署管理脚本 `desploy.sh`（推荐，支持后台运行、拉取代码与一键重启）：
-
-```bash
-./desploy.sh start             # 后台启动（自动检测 .env 并进行 HTTP 健康检查）
-./desploy.sh status            # 查看 PID、运行时长与健康状态
-./desploy.sh restart           # 重启服务
-./desploy.sh stop              # 优雅停止服务
-./desploy.sh pull [branch]     # 拉取最新 Git 代码
-./desploy.sh deploy [branch]   # 一键发布：拉取代码 -> 更新依赖 -> 重启服务
-./desploy.sh logs [n]          # 查看/实时跟踪服务日志
-```
-
-方式二：前台直接启动：
+### 2. 启动 Web 工作台
 
 ```bash
-python3 run.py
-# 启动后访问 http://127.0.0.1:8765/
-# 或自动打开浏览器：
+# 方式一：后台部署脚本启动（推荐，自动初始化 .env 并做健康检查）
+./desploy.sh start
+
+# 方式二：前台直接运行并自动打开浏览器
 python3 run.py --open
 ```
 
-### 4. 命令行模式（可选）
+启动后访问 **`http://127.0.0.1:8765/`** 即可在界面输入目标 URL、预览匹配规则与输出路径，并实时监控抓取过程。
+
+---
+
+## 使用指南
+
+### 服务部署管理 (`desploy.sh`)
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `./desploy.sh start` | 后台启动服务（缺少 `.env` 时自动从 `.env.example` 生成） |
+| `./desploy.sh status` | 查看进程 PID、运行时长与 HTTP 健康状态 |
+| `./desploy.sh restart` / `stop` | 重启或优雅停止服务 |
+| `./desploy.sh pull [branch]` | 拉取最新 Git 代码 |
+| `./desploy.sh deploy [branch]` | 一键发布：拉取代码 → 更新依赖（`INSTALL_DEPS=1`）→ 重启服务 |
+| `./desploy.sh logs [n]` | 查看最近 `n` 行或实时跟踪服务日志 |
+
+### 命令行模式 (`run.py crawl`)
+
+适合定时任务、批处理与 CI 脚本：
 
 ```bash
-# 子目录模式抓取
+# 子目录模式（默认基于缓存增量补充）
 python3 run.py crawl https://docs.python.org/3/tutorial/ --scope subpath --max-pages 200
 
-# 根目录模式抓取
-python3 run.py crawl https://example.com/blog/ --scope root --max-pages 500
+# 根目录整站抓取（清空历史缓存从零重抓）
+python3 run.py crawl https://example.com/ --scope root --max-pages 500 --reset
 
-# 二级域名模式抓取（自动按单域名拆分导出）
-python3 run.py crawl https://example.com/ --scope subdomain --max-pages 1000
+# 跨子域名抓取（自动按单个子域名拆分导出）
+python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pages 1000
+```
+
+<details>
+<summary><strong>展开查看常用 CLI 参数与 .env 核心配置</strong></summary>
+
+#### 常用 CLI 参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--scope` | 抓取范围：`root` \| `subdomain` \| `subpath` |
+| `--subpath` | `subpath` 模式下手动指定路径前缀 |
+| `--mode` | 抓取模式：`two_phase` \| `structure_only` \| `sitemap_only` |
+| `--structure-depth` / `--max-depth` | 阶段一主结构最大深度 / 阶段二全量最大深度 |
+| `--max-pages` | 最大抓取页面数（`0` 表示不限制） |
+| `--workers` / `--delay` | 并发线程数 / 请求礼貌延时（秒） |
+| `--cache-mode` / `--reset` | 缓存策略 `supplement` \| `clear`（`--reset` 等同于 `clear`） |
+| `--no-sitemap` / `--respect-robots` | 禁用 Sitemap 解析 / 严格遵守 `robots.txt` |
+| `--ignore-query` / `--no-adapters` | 忽略查询参数 / 禁用内置站点适配器 |
+
+#### `.env` 核心配置（完整字段见 [`.env.example`](.env.example)）
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8765` | Web 服务监听地址与端口 |
+| `OUTPUT_DIR` | `./output` | 抓取结果根目录 |
+| `SPLIT_SUBDOMAIN_OUTPUT` | `true` | 跨子域名模式按单个域名拆分输出文件夹 |
+| `EXPORT_XLSX` | `true` | 生成多 Sheet 图表 Excel（需安装 `openpyxl`） |
+| `DEFAULT_SCOPE` / `DEFAULT_CRAWL_MODE` | `subpath` / `two_phase` | Web 界面与 CLI 的默认范围及模式 |
+| `DEFAULT_WORKERS` / `DEFAULT_DELAY` | `6` / `0.2` | 默认并发数与礼貌请求间隔（秒） |
+| `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 可选 HTTP/HTTPS 代理地址 |
+
+</details>
+
+---
+
+## 输出产物
+
+每次任务的结果统一落盘至 `output/<domain>/`（如 `output/www.example.com/`）：
+
+| 文件 | 格式 | 说明 |
+| :--- | :--- | :--- |
+| `<site>_summary.xlsx` | Excel | **3-Sheet 可视化报告**：`概览仪表盘`（KPI 卡片 + 环形图 / 水平堆积条形图 / 深度柱状图）、`栏目结构汇总`、`URL明细`（含状态标签与超链接） |
+| `summary.csv` | CSV | UTF-8-SIG 全站概览 + 一/二/三级栏目汇总 + URL 明细 |
+| `urls.csv` | CSV | 全量结构化 URL 明细表 |
+| `urls.txt` | TXT | 去重后的纯文本 URL 列表 |
+| `summary.json` | JSON | 结构化统计摘要 |
+| `structure_tree.json` | JSON | 主结构目录树数据 |
+| `site_urls.db` | SQLite | 持久化 URL 数据库与断点续传队列 |
+| `crawl.log` | Log | 完整任务运行日志 |
+
+---
+
+## 项目结构
+
+```text
+site_spider/
+├── run.py                      # 统一启动入口（Web 工作台 & CLI）
+├── desploy.sh                  # 后台启停、状态巡检与一键部署脚本
+├── .env.example                # 环境配置模板
+├── requirements.txt            # 可选增强依赖（openpyxl）
+├── tests/
+│   └── test_site_spider.py     # 单元测试与端到端集成测试
+└── site_spider/                # 核心 Python 包
+    ├── config.py               # .env 配置加载与 AppConfig
+    ├── models.py               # 请求参数与实时状态快照模型
+    ├── scope.py                # URL 规范化、范围判定与模板提取
+    ├── http_client.py          # 弹性 HTTP 客户端（重试 / 代理 / 可中断休眠）
+    ├── parser.py               # HTML 导航链接、robots.txt 与递归 Sitemap 解析
+    ├── storage.py              # 线程安全 SQLite 存储与持久化队列
+    ├── crawler.py              # 两阶段可暂停通用爬虫核心引擎
+    ├── exporter.py             # 单域名多格式报告与图表 Excel 导出器
+    ├── task_manager.py         # 任务调度、SSE 实时广播与历史站点管理
+    ├── adapters/
+    │   └── huawei_community.py # 华为消费者社区 SGW API 适配器
+    └── web/
+        ├── server.py           # 多线程 HTTP / REST API / SSE 服务
+        ├── templates/          # index.html 工作台页面
+        └── static/             # style.css / app.js / icons.svg
+```
+
+### 运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
