@@ -21,20 +21,25 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     TZ=Asia/Shanghai
 
 WORKDIR /app
 
-# 基础证书与时区支持
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+# 基础证书、时区支持与 libatomic1（Playwright 内置 Node.js driver 运行依赖 libatomic.so.1）
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        tzdata \
+        libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # 先安装依赖以充分利用 Docker 层缓存（仅改业务代码时无需重装依赖/浏览器）
 COPY requirements.txt ./
 
 RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
     if [ -z "${PIP_INDEX_URL}" ]; then unset PIP_INDEX_URL; fi; \
     if [ -z "${PLAYWRIGHT_DOWNLOAD_HOST}" ]; then unset PLAYWRIGHT_DOWNLOAD_HOST; fi; \
     if [ "${INSTALL_PLAYWRIGHT}" = "true" ] || [ "${INSTALL_PLAYWRIGHT}" = "1" ]; then \
