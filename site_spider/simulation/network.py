@@ -185,6 +185,11 @@ def _proxy_connection(
 
 
 def get(url: str, headers: dict[str, str], timeout: float, limit: int = BODY_LIMIT) -> Response:
+    return request(url, headers, timeout, limit)
+
+
+def request(url: str, headers: dict[str, str], timeout: float, limit: int,
+            *, method: str = "GET", body: bytes | None = None) -> Response:
     normalized = public_url(url)
     parts = urlsplit(normalized)
     host = parts.hostname
@@ -219,7 +224,7 @@ def get(url: str, headers: dict[str, str], timeout: float, limit: int = BODY_LIM
                 conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=host)
             target = parts.path + ("?" + parts.query if parts.query else "")
             req_headers = sent
-        conn.request("GET", target, headers=req_headers)
+        conn.request(method, target, headers=req_headers, body=body)
         with conn.getresponse() as response:
             fields = {k.lower(): v for k, v in response.getheaders()}
             data, truncated = _body(response, limit)

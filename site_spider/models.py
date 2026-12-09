@@ -46,6 +46,7 @@ class CrawlRequest:
     export_xlsx: bool = True
     cache_mode: str = "supplement"  # supplement (基于缓存补充抓取) | clear (清除缓存重新抓取)
     reset_progress: bool = False  # backward-compatible alias for cache_mode="clear"
+    discover_js_links: bool = True
 
     def effective_cache_mode(self) -> str:
         if self.reset_progress or self.cache_mode == "clear":

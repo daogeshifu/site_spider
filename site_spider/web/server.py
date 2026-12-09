@@ -318,6 +318,7 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     timeout=max(3, min(120, int(body.get("timeout", cfg.default_timeout)))),
                     retries=max(1, min(10, int(body.get("retries", cfg.default_retries)))),
                     use_sitemap=bool(body.get("use_sitemap", cfg.use_sitemap)),
+                    discover_js_links=bool(body.get("discover_js_links", cfg.discover_js_links)),
                     respect_robots=bool(body.get("respect_robots", cfg.respect_robots)),
                     ignore_query_params=bool(body.get("ignore_query_params", cfg.ignore_query_params)),
                     enable_site_adapters=bool(body.get("enable_site_adapters", cfg.enable_site_adapters)),

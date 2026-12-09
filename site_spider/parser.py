@@ -27,6 +27,7 @@ class ExtractedLink:
     anchor_text: str = ""
     in_nav: bool = False
     in_footer: bool = False
+    source: str = ""
 
 
 @dataclass
@@ -37,6 +38,7 @@ class ParsedPage:
     canonical_url: str = ""
     base_href: str = ""
     links: list[ExtractedLink] = field(default_factory=list)
+    has_javascript: bool = False
 
     @property
     def best_title(self) -> str:
@@ -59,6 +61,7 @@ class _StructureHTMLParser(HTMLParser):
         self.canonical_url: str = ""
         self.base_href: str = ""
         self.links: list[ExtractedLink] = []
+        self.has_javascript = False
 
         self._in_title = False
         self._in_h1 = False
@@ -75,6 +78,13 @@ class _StructureHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+
+        if t == "script":
+            kind = attr_map.get("type", "").lower().split(";")[0].strip()
+            if not kind or kind == "module" or "javascript" in kind or "ecmascript" in kind:
+                self.has_javascript = True
+        elif "onclick" in attr_map or attr_map.get("href", "").lower().startswith("javascript:"):
+            self.has_javascript = True
 
         if t == "base" and not self.base_href:
             href = attr_map.get("href", "").strip()
@@ -193,6 +203,7 @@ def parse_html_page(html: str, page_url: str) -> ParsedPage:
         canonical_url=canonical,
         base_href=base_href,
         links=parser.links,
+        has_javascript=parser.has_javascript,
     )
 
 

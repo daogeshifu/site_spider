@@ -34,6 +34,7 @@
     delay: $("delay"),
     settingsSummary: $("settingsSummary"),
     useSitemap: $("useSitemap"),
+    discoverJsLinks: $("discoverJsLinks"),
     ignoreQuery: $("ignoreQuery"),
     respectRobots: $("respectRobots"),
     enableAdapters: $("enableAdapters"),
@@ -859,6 +860,7 @@
       workers: Number(els.workers.value || 6),
       delay: Number(els.delay.value || 0.2),
       use_sitemap: els.useSitemap.checked,
+      discover_js_links: els.discoverJsLinks.checked,
       ignore_query_params: els.ignoreQuery.checked,
       respect_robots: els.respectRobots.checked,
       enable_site_adapters: els.enableAdapters.checked,
@@ -1195,6 +1197,7 @@
       els.delay.value = cfg.default_delay ?? 0.2;
       updateSettingsSummary();
       els.useSitemap.checked = Boolean(cfg.use_sitemap);
+      els.discoverJsLinks.checked = cfg.discover_js_links !== false;
       els.ignoreQuery.checked = Boolean(cfg.ignore_query_params);
       els.respectRobots.checked = Boolean(cfg.respect_robots);
       els.enableAdapters.checked = Boolean(cfg.enable_site_adapters);

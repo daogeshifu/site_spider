@@ -170,6 +170,7 @@ class AppConfig:
     strip_query_params: tuple[str, ...] = DEFAULT_STRIP_PARAMS
     exclude_extensions: tuple[str, ...] = DEFAULT_EXCLUDE_EXTENSIONS
     enable_site_adapters: bool = True
+    discover_js_links: bool = True
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize defaults for the Web UI frontend."""
@@ -189,6 +190,7 @@ class AppConfig:
             "default_timeout": self.default_timeout,
             "default_retries": self.default_retries,
             "use_sitemap": self.use_sitemap,
+            "discover_js_links": self.discover_js_links,
             "respect_robots": self.respect_robots,
             "ignore_query_params": self.ignore_query_params,
             "enable_site_adapters": self.enable_site_adapters,
@@ -247,6 +249,7 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         verify_ssl=_as_bool(get("VERIFY_SSL"), True),
         simulation_allow_fake_ip=_as_optional_bool(get("SIMULATION_ALLOW_FAKE_IP")),
         use_sitemap=_as_bool(get("USE_SITEMAP"), True),
+        discover_js_links=_as_bool(get("DISCOVER_JS_LINKS"), True),
         respect_robots=_as_bool(get("RESPECT_ROBOTS"), False),
         ignore_query_params=_as_bool(get("IGNORE_QUERY_PARAMS"), False),
         strip_query_params=_as_csv_tuple(get("STRIP_QUERY_PARAMS"), DEFAULT_STRIP_PARAMS),

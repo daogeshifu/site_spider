@@ -76,6 +76,7 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         retries=args.retries if args.retries is not None else cfg.default_retries,
         use_sitemap=not args.no_sitemap if args.no_sitemap else cfg.use_sitemap,
         respect_robots=args.respect_robots or cfg.respect_robots,
+        discover_js_links=cfg.discover_js_links if args.js_links is None else args.js_links,
         ignore_query_params=args.ignore_query or cfg.ignore_query_params,
         enable_site_adapters=not args.no_adapters if args.no_adapters else cfg.enable_site_adapters,
         split_subdomain_output=cfg.split_subdomain_output,
@@ -141,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_crawl.add_argument("--timeout", type=int, default=None, help="请求超时（秒）")
     p_crawl.add_argument("--retries", type=int, default=None, help="失败重试次数")
     p_crawl.add_argument("--no-sitemap", action="store_true", help="禁用自动 Sitemap 解析")
+    p_crawl.add_argument("--js-links", action=argparse.BooleanOptionalAction, default=None,
+                         help="渲染 JavaScript 并发现异步链接和分类卡片的跳转地址")
     p_crawl.add_argument("--respect-robots", action="store_true", help="严格遵守 robots.txt")
     p_crawl.add_argument("--ignore-query", action="store_true", help="忽略 URL 查询参数")
     p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")

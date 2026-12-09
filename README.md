@@ -78,6 +78,12 @@ python3 run.py --open
 
 ## 使用指南
 
+### 全站抓取的 JS 链接发现
+
+「高级设置 → 发现 JS 异步链接与分类卡片」默认开启。含脚本的 HTML 页面会在 Chromium 中执行，等待异步内容并滚动触发懒加载。对没有普通链接的分类卡片，系统在隔离页面中识别新窗口、当前页导航和前端路由的目标地址，并按任务的目录、深度与 URL 去重规则继续抓取。URL 明细的来源列用 `rendered_link` 和 `card_navigation` 标记这两种发现方式。
+
+例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」和「基于缓存补充抓取」即可从现有商城入口重新发现链接。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值；环境变量为 `DISCOVER_JS_LINKS`。此功能需要 Playwright 和 Chromium。轻量部署缺少浏览器时，任务会记录提醒并继续解析 HTML 和 Sitemap。
+
 ### 单页爬虫模拟
 
 顶部导航的 **爬虫模拟** 打开 `/crawler-test`。可按平台名、爬虫标识或用途筛选 18 个平台，也可从「抓取结果 → URL 明细」直接带入网页地址。选择抓取用途后，服务先检查目标路径的 robots.txt，再展示 HTTP 状态、正文、请求头、重定向和原始响应。请求使用当前服务的网络出口。

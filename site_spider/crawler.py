@@ -13,11 +13,15 @@ from urllib.robotparser import RobotFileParser
 
 from .adapters import HuaweiCommunityAdapter
 from .config import AppConfig
+from .discovery import PageDiscovery
 from .exporter import build_summary_xlsx_name, export_store
-from .http_client import CrawlStoppedError, ResilientHttpClient
+from .http_client import CrawlStoppedError, HttpResponse, ResilientHttpClient
 from .models import CrawlRequest, LogEntry, TaskSnapshot, local_now_hms, utc_now_iso
-from .parser import guess_default_sitemaps, parse_html_page, parse_robots_txt, parse_sitemap_bytes
+from .parser import ExtractedLink, guess_default_sitemaps, parse_html_page, parse_robots_txt, parse_sitemap_bytes
 from .scope import ScopePolicy, classify_url, normalize_url
+from .simulation import network, renderer
+from .simulation.catalog import Agent
+from .simulation.robots import RobotsPolicy
 from .storage import SiteUrlStore
 
 PHASE_LABELS = {
@@ -90,6 +94,12 @@ class SiteCrawler:
         self._last_emit_mono = 0.0
         self._robots: RobotFileParser | None = None
         self._thread: threading.Thread | None = None
+
+        self._render_slots = threading.BoundedSemaphore(min(2, max(req.workers, 1)))
+        self._render_unavailable = threading.Event()
+        self._render_agent = Agent(app_config.user_agent, "站点链接发现", app_config.user_agent,
+                                   page_headers=(("Accept-Language", app_config.accept_language),))
+        self._render_robots = RobotsPolicy(self._render_agent, req.timeout) if req.respect_robots else None
 
         self.client = ResilientHttpClient(
             user_agent=app_config.user_agent,
@@ -412,6 +422,37 @@ class SiteCrawler:
             )
         return row
 
+    def _discover_rendered_links(self, response: HttpResponse) -> list[ExtractedLink]:
+        if self._render_unavailable.is_set():
+            return []
+        with self._render_slots:
+            self._wait_if_paused()
+            if self._render_unavailable.is_set():
+                return []
+            cfg = self.app_config
+            with network.use_options(allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
+                                     http_proxy=cfg.http_proxy, https_proxy=cfg.https_proxy):
+                result = renderer.capture(response.url, self._render_agent, self._render_robots,
+                                          self.req.timeout, discovery=PageDiscovery(response))
+            self._wait_if_paused()
+            if result["status"] == "skipped":
+                if not self._render_unavailable.is_set():
+                    self._render_unavailable.set()
+                    self.log("WARN", f"JS 链接发现不可用，本次继续静态抓取。{result['reason']}")
+            elif result["status"] == "failed":
+                self.log("WARN", f"JS 链接发现未完成 ({response.url})：{result['reason']}")
+            elif result["status"] == "warning":
+                self.log("WARN", f"JS 链接发现不完整 ({response.url})：{result['reason']}。")
+            links = []
+            for row in result.get("links", []):
+                if not isinstance(row, dict) or not isinstance(row.get("href"), str):
+                    continue
+                source = row.get("source")
+                if source in ("rendered_link", "card_navigation") and len(row["href"]) <= 8192:
+                    links.append(ExtractedLink(row["href"], str(row.get("anchor_text", ""))[:160],
+                                               in_nav=bool(row.get("in_nav")), source=source))
+            return links
+
     def _fetch_and_process_item(self, item: dict[str, Any], phase_mode: str) -> None:
         url = item["url"]
         depth = item["depth"]
@@ -476,6 +517,8 @@ class SiteCrawler:
             html_text = resp.text()
             parsed = parse_html_page(html_text, final_url)
             title = parsed.best_title
+            if self.req.discover_js_links and parsed.has_javascript and self.policy.allows(final_url):
+                parsed.links.extend(self._discover_rendered_links(resp))
 
             seen_on_page: set[str] = set()
             next_depth = depth + 1
@@ -521,7 +564,7 @@ class SiteCrawler:
                         "url_pattern": l_info["url_pattern"],
                         "anchor_text": link.anchor_text,
                         "parent_url": final_url,
-                        "source": "nav" if link.in_nav else ("structure_crawl" if phase_mode == "structure" else "detail_crawl"),
+                        "source": link.source or ("nav" if link.in_nav else f"{phase_mode}_crawl"),
                     }
                 )
 
@@ -543,6 +586,10 @@ class SiteCrawler:
                             "anchor_text": link.anchor_text,
                         }
                     )
+
+            js_count = sum(row["source"] in ("rendered_link", "card_navigation") for row in url_rows_to_upsert)
+            if js_count:
+                self.log("INFO", f"JS 补充发现 {js_count} 个目录范围内链接：{final_url}")
 
         # Record the crawled page itself
         self_info = classify_url(
