@@ -53,7 +53,7 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 安装可选依赖（用于导出带图表 Excel）
+### 1. 安装可选依赖（Excel 导出与 JavaScript 渲染）
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -77,6 +77,18 @@ python3 run.py --open
 ---
 
 ## 使用指南
+
+### 单页爬虫模拟
+
+顶部导航的 **爬虫模拟** 打开 `/crawler-test`。可按平台名、爬虫标识或用途筛选 18 个平台，也可从「抓取结果 → URL 明细」直接带入网页地址。选择抓取用途后，服务先检查目标路径的 robots.txt，再展示 HTTP 状态、正文、请求头、重定向和原始响应。请求使用当前服务的网络出口。
+
+谷歌、百度和必应还可对比执行 JavaScript 前后的正文字符、H1 数量和站内链接。安装上述依赖后，使用启动服务的同一 Python 环境安装 Chromium。
+
+```bash
+python3 -m playwright install chromium
+```
+
+原始 HTTP 抓取仅需 Python 标准库。渲染运行时不可用时，结果页会显示原因并保留原始抓取证据。
 
 ### 服务部署管理 (`desploy.sh`)
 
@@ -161,7 +173,7 @@ site_spider/
 ├── run.py                      # 统一启动入口（Web 工作台 & CLI）
 ├── desploy.sh                  # 后台启停、状态巡检与一键部署脚本
 ├── .env.example                # 环境配置模板
-├── requirements.txt            # 可选增强依赖（openpyxl）
+├── requirements.txt            # 可选增强依赖（openpyxl、Playwright）
 ├── tests/
 │   └── test_site_spider.py     # 单元测试与端到端集成测试
 └── site_spider/                # 核心 Python 包

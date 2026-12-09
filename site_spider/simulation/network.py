@@ -34,7 +34,7 @@ def public_url(value: str) -> str:
     raw = value.strip()
     if not raw or len(raw) > 8192 or any(ord(ch) < 32 for ch in raw) or "\\" in raw:
         raise ValueError("请输入有效的公开网页地址。")
-    if not re.match(r"^[a-z][a-z\d+.-]*:", raw, re.I):
+    if not re.match(r"^[a-z][a-z\d+.-]*:", raw, re.I) or re.match(r"^[\w.-]+:\d+(?:[/?#]|$)", raw):
         raw = "https://" + raw
     try:
         parts = urlsplit(raw)

@@ -630,6 +630,7 @@
             <td>
               <a class="url-cell-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${escapeHtml(item.url)}</a>
               ${item.title ? `<div class="url-cell-title">${escapeHtml(item.title)}</div>` : ""}
+              <a class="url-simulate" href="/crawler-test?url=${encodeURIComponent(item.url)}">爬虫模拟</a>
             </td>
             <td>${statusHtml}</td>
             <td><span class="pill ${phaseCls}">${phaseTxt}</span></td>

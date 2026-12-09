@@ -15,7 +15,10 @@ from ..config import AppConfig
 from ..exporter import build_summary_xlsx_name
 from ..models import CrawlRequest
 from ..scope import ScopePolicy
+from ..simulation.catalog import BY_ID
+from ..simulation.runner import simulate
 from ..task_manager import TaskManager
+from .crawler_views import crawler_page
 
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = WEB_DIR / "templates"
@@ -125,6 +128,19 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
             # UI & Static assets
             if path in ("/", "/index.html"):
                 self._serve_file(TEMPLATES_DIR / "index.html")
+                return
+            if path.rstrip("/") == "/crawler-test" or path.startswith("/crawler-test/"):
+                slug = path.rstrip("/")[len("/crawler-test"):].lstrip("/")
+                if slug and slug not in BY_ID:
+                    self._send_error_json(404, "未找到该爬虫平台")
+                    return
+                body = crawler_page(BY_ID.get(slug), q_str("url")[:8192], q_str("agent")).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path.startswith("/static/"):
                 rel = path[len("/static/"):]
@@ -242,6 +258,13 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
+
+            if path == "/api/crawler/test":
+                result = simulate(str(body.get("url") or ""), str(body.get("platform") or ""),
+                                  str(body["agent"]) if body.get("agent") is not None else None,
+                                  timeout=min(60, self.server.app_config.default_timeout))
+                self._send_json({"ok": True, "result": result})
+                return
 
             if path == "/api/preview-scope":
                 raw_url = str(body.get("url") or "").strip()

@@ -1,7 +1,7 @@
 /* Shared by every crawler profile, for both the HTTP fetch and the Chromium document. */
 const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 
-function node(tag, text, className) {
+export function node(tag, text, className) {
   const el = document.createElement(tag);
   if (text != null) el.textContent = text;
   if (className) el.className = className;
@@ -99,25 +99,6 @@ function stageState(panel, state, label) {
   panel.querySelector('.stage-status').textContent = label;
 }
 
-export function resetStage(panel, phase = 'idle') {
-  const render = panel.classList.contains('render');
-  const waiting = phase === 'loading';
-  const failed = phase === 'error';
-  stageState(panel, phase, failed ? '未完成' : waiting ? (render ? '等待抓取' : '测试中') : '待测试');
-  panel.querySelector('.header-origin').textContent = '预设字段';
-  panel.querySelector('.request-data').replaceChildren(headerTable(JSON.parse(panel.dataset.preset)));
-  const title = render ? '等待渲染' : '等待网页响应';
-  let hint = render ? '抓取到 HTML 后，可查看执行 JavaScript 后的正文和源码。' : '输入网址开始测试，可查看页面标题、正文及原始数据。';
-  if (waiting) hint = render ? '取得可渲染的 HTML 后开始加载。' : '正在检查 robots.txt 并等待网页返回数据。';
-  if (failed) hint = '请查看表单中的提示，再次开始测试。';
-  panel.querySelector('.content-origin').textContent = render ? '渲染后的 DOM' : '原始响应';
-  panel.querySelector('.content-data').replaceChildren(emptyContent(failed ? '未取得测试结果' : title, hint));
-  for (const el of panel.querySelectorAll('.stage-summary, .stage-supplement')) {
-    el.replaceChildren();
-    el.hidden = true;
-  }
-}
-
 function requestEvidence(panel, result, observed) {
   const request = result.request || observed.at(-1);
   const rules = result.robots;
@@ -154,7 +135,7 @@ function requestEvidence(panel, result, observed) {
   }
 }
 
-function outcome(result, render) {
+export function outcome(result, render) {
   const code = result.request?.status_code;
   if (result.status === 'skipped') return ['skipped', '已跳过'];
   if (code === 429) return ['warning', '受到限流'];
@@ -213,6 +194,7 @@ function contentEvidence(panel, result, render) {
     body.append(node('p', message, 'notice'));
   }
   if (request.network_idle_timed_out) body.append(node('p', '等待网络空闲超时，展示当时取得的 DOM。', 'notice'));
+  if (result.content_note) body.append(node('p', result.content_note, 'notice'));
   if (source === '' || (!render && request.size_bytes === 0)) {
     const empty = render ? emptyContent('渲染快照为空', '浏览器未记录到 DOM 源码。') : emptyContent('响应正文为空', '服务器返回了响应头，正文为 0 字节。');
     body.append(empty);

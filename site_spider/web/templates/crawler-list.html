@@ -1,0 +1,26 @@
+<header class="sim-page-head catalog-intro">
+  <div><h1>爬虫模拟</h1><p>选择平台，查看爬虫访问网页时收到的响应，以及执行 JavaScript 后的内容变化。</p></div>
+  <dl class="catalog-totals" aria-label="平台覆盖"><div><dt>可选平台</dt><dd>$count</dd></div><div><dt>平台分类</dt><dd>$group_count</dd></div><div><dt>支持渲染</dt><dd>$render_count</dd></div></dl>
+</header>
+<div class="catalog-layout" id="catalog">
+  <aside class="catalog-rail">
+    <div class="card rail-card">
+      <h2>平台分类</h2>
+      <div class="group-filters" role="group" aria-label="筛选平台分类">
+        <button type="button" class="group-filter" data-group="" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"></use></svg><span>全部平台</span><b>$count</b></button>
+        $filters
+      </div>
+      <label class="render-filter"><input type="checkbox" id="render-only">仅看支持渲染的平台</label>
+    </div>
+    <div class="rail-note"><strong>关于模拟访问</strong><p>请求由 Site Spider 发起。部分平台提供关联爬虫或通用预览，详情页可核对标识来源。</p></div>
+  </aside>
+  <section class="card directory" aria-labelledby="directory-title">
+    <header class="directory-head">
+      <div><h2 id="directory-title">平台目录</h2><span class="count-note" id="match-count" role="status">$count 个平台</span></div>
+      <label class="platform-search"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#adjustments-horizontal"></use></svg><input type="search" id="platform-search" aria-label="搜索平台或爬虫标识" placeholder="搜索平台或爬虫标识" autocomplete="off"></label>
+    </header>
+    <div class="directory-body">$groups
+      <div class="no-matches" id="no-matches" hidden><strong>没有找到匹配的平台</strong><p>可以更换关键词，或清除分类与渲染筛选。</p><button type="button" id="clear-filters" class="btn btn-secondary btn-sm">清除筛选</button></div>
+    </div>
+  </section>
+</div>

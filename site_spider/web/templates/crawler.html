@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$title · Site Spider</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/crawler.css">
+  <script type="module" src="/static/crawler.js"></script>
+</head>
+<body class="sim-page">
+  <header class="topbar">
+    <div class="page-width topbar-inner">
+      <a class="brand" href="/"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#topology-star-3"></use></svg></span>Site Spider</a>
+      <nav class="top-navigation" aria-label="工作台导航">
+        <a href="/#crawl-config">抓取配置</a><a href="/#liveResultSection">抓取结果</a><a href="/crawler-test" aria-current="page">爬虫模拟</a>
+      </nav>
+    </div>
+  </header>
+  <main class="page-width sim-workspace">$content</main>
+</body>
+</html>
