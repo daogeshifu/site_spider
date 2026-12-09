@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""
+Site Spider 启动入口：
+  1) 默认启动 Web HTML 界面：
+     python3 run.py
+     python3 run.py --port 8765 --open
+
+  2) 命令行直接抓取模式（适合脚本/定时任务）：
+     python3 run.py crawl https://example.com/docs/ --scope subpath --max-pages 500
+"""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+
+from site_spider.config import load_config
+from site_spider.crawler import SiteCrawler
+from site_spider.models import CrawlRequest
+from site_spider.web.server import create_server
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.env) if args.env else None)
+    if args.host:
+        cfg.app_host = args.host
+    if args.port:
+        cfg.app_port = args.port
+
+    server = create_server(cfg)
+    url = f"http://{cfg.app_host}:{cfg.app_port}/"
+    print("=" * 60)
+    print("  Site Spider · 通用站点 URL 结构爬虫 Web 服务已启动")
+    print("=" * 60)
+    print(f"  访问地址  : {url}")
+    print(f"  配置文件  : {cfg.env_file}")
+    print(f"  输出目录  : {cfg.output_dir}/<单域名>/")
+    print("  按 Ctrl+C 停止服务")
+    print("=" * 60, flush=True)
+
+    if args.open or cfg.auto_open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    def _handle_sigterm(signum: int, _frame: object) -> None:
+        print(f"\n收到信号 {signum}，正在优雅关闭服务...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n正在关闭服务...", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+def _cmd_crawl(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.env) if args.env else None)
+    req = CrawlRequest(
+        url=args.url,
+        scope=args.scope or cfg.default_scope,
+        custom_subpath=args.subpath or "",
+        crawl_mode=args.mode or cfg.default_crawl_mode,
+        structure_max_depth=args.structure_depth if args.structure_depth is not None else cfg.structure_max_depth,
+        max_depth=args.max_depth if args.max_depth is not None else cfg.default_max_depth,
+        max_pages=args.max_pages if args.max_pages is not None else cfg.default_max_pages,
+        workers=args.workers if args.workers is not None else cfg.default_workers,
+        delay=args.delay if args.delay is not None else cfg.default_delay,
+        timeout=args.timeout if args.timeout is not None else cfg.default_timeout,
+        retries=args.retries if args.retries is not None else cfg.default_retries,
+        use_sitemap=not args.no_sitemap if args.no_sitemap else cfg.use_sitemap,
+        respect_robots=args.respect_robots or cfg.respect_robots,
+        ignore_query_params=args.ignore_query or cfg.ignore_query_params,
+        enable_site_adapters=not args.no_adapters if args.no_adapters else cfg.enable_site_adapters,
+        split_subdomain_output=cfg.split_subdomain_output,
+        export_xlsx=cfg.export_xlsx,
+        reset_progress=args.reset,
+    )
+
+    def _on_event(ev_type: str, data: dict) -> None:
+        if ev_type == "log":
+            print(f"[{data['timestamp']}] [{data['level']}] {data['message']}", flush=True)
+
+    crawler = SiteCrawler(task_id="cli", req=req, app_config=cfg, on_event=_on_event)
+    try:
+        snap = crawler.run_blocking()
+    except KeyboardInterrupt:
+        print("\n收到中断信号，正在导出当前已抓取结果...", file=sys.stderr, flush=True)
+        crawler.stop()
+        snap = crawler.snapshot()
+    finally:
+        crawler.close()
+
+    print("\n=== 抓取结果汇总 ===")
+    print(f"  输出目录   : {snap.output_dir}")
+    print(f"  总 URL 数  : {snap.discovered_urls} (主结构 {snap.structure_urls} / 详细 {snap.detail_urls})")
+    print(f"  已抓取页数 : {snap.crawled_pages} (失败 {snap.failed_pages})")
+    print(f"  栏目层级   : L1={snap.l1_count}, L2={snap.l2_count}, L3={snap.l3_count}")
+    print(f"  总耗时     : {snap.elapsed_seconds}s")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Site Spider - 通用站点 URL 结构爬虫（Web HTML 界面 + CLI）"
+    )
+    parser.add_argument("--env", default=None, help="指定 .env 配置文件路径（默认读取项目根目录 .env）")
+    parser.add_argument("--host", default=None, help="Web 服务监听地址（覆盖 .env 中的 APP_HOST）")
+    parser.add_argument("--port", type=int, default=None, help="Web 服务端口（覆盖 .env 中的 APP_PORT）")
+    parser.add_argument("--open", action="store_true", help="启动 Web 服务后自动打开浏览器")
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_crawl = subparsers.add_parser("crawl", help="通过命令行直接执行一次站点抓取")
+    p_crawl.add_argument("url", help="目标站点 URL")
+    p_crawl.add_argument(
+        "--scope",
+        choices=["root", "subdomain", "subpath"],
+        default=None,
+        help="抓取范围: root(根目录) | subdomain(二级域名) | subpath(子目录)",
+    )
+    p_crawl.add_argument("--subpath", default="", help="subpath 模式下手动指定子目录前缀")
+    p_crawl.add_argument(
+        "--mode",
+        choices=["two_phase", "structure_only", "sitemap_only"],
+        default=None,
+        help="抓取模式: two_phase(先主结构再详细) | structure_only | sitemap_only",
+    )
+    p_crawl.add_argument("--structure-depth", type=int, default=None, help="阶段一主结构最大深度")
+    p_crawl.add_argument("--max-depth", type=int, default=None, help="阶段二最大抓取深度")
+    p_crawl.add_argument("--max-pages", type=int, default=None, help="最大抓取页面数 (0=不限)")
+    p_crawl.add_argument("--workers", type=int, default=None, help="并发线程数")
+    p_crawl.add_argument("--delay", type=float, default=None, help="请求延时（秒）")
+    p_crawl.add_argument("--timeout", type=int, default=None, help="请求超时（秒）")
+    p_crawl.add_argument("--retries", type=int, default=None, help="失败重试次数")
+    p_crawl.add_argument("--no-sitemap", action="store_true", help="禁用自动 Sitemap 解析")
+    p_crawl.add_argument("--respect-robots", action="store_true", help="严格遵守 robots.txt")
+    p_crawl.add_argument("--ignore-query", action="store_true", help="忽略 URL 查询参数")
+    p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")
+    p_crawl.add_argument("--reset", action="store_true", help="清空当前域名历史断点重新抓取")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "crawl":
+        return _cmd_crawl(args)
+    return _cmd_serve(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

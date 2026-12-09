@@ -1,0 +1,5 @@
+# 核心运行仅依赖 Python 3.9+ 标准库（零依赖即可直接启动 Web 界面与爬虫）
+# 以下为可选增强依赖：
+
+# 生成带样式的多 Sheet Excel 报告 (summary.xlsx)
+openpyxl>=3.1.0
