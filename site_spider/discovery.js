@@ -7,10 +7,28 @@
   const navSelector = 'nav, header, [role="navigation"], [role="menu"], [class*="category"], [class*="breadcrumb"]';
   const cards = [
     '[role="link"]', '.category-card', '.category-item', '.category-title', '.nav-card',
-    '[class*="category-card__title"]', '.category-list > *', '.swiper-slide .view-list-title',
+    '[class*="category-card"]', '[class*="category-title"]', '[class*="category-item"]',
+    '.category-list > *', '.swiper-slide .view-list-title',
+    '[class*="offer-link"]', '[class*="card-link"]', '[class*="jump-link"]',
+    '.card-container', '[class*="temp-activity"]',
     'nav [onclick]', '[onclick*="location"]', '[onclick*="window.open"]',
   ].join(',');
-  const linkAttributes = ['href', 'data-href', 'data-url', 'data-link', 'data-link-url'];
+  const pointerCardSelector = [
+    '[class*="card"]', '[class*="banner"]', '[class*="activity"]', '[class*="tile"]',
+    '[class*="promo"]', '[class*="benefit"]', '.swiper-slide',
+  ].join(',');
+  const ignoreProbeSelector = [
+    'form', '[contenteditable="true"]', '[download]', '[disabled]', '[aria-disabled="true"]',
+    '[class*="cookie"]', '[class*="consent"]', '[id*="cookie"]', '[id*="consent"]',
+    '[class*="popup__close"]', '[class*="close-btn"]', '[class*="search"]',
+    '[class*="button-prev"]', '[class*="button-next"]', '[class*="pagination"]',
+    '[class*="back-to-top"]', '[class*="disclaimer-popup"]',
+  ].join(',');
+  const linkAttributes = [
+    'href', 'data-href', 'data-url', 'data-link', 'data-link-url',
+    'data-pc-href', 'data-mobile-href', 'data-jump-url', 'data-jump-link', 'data-target-url',
+  ];
+  const linkSelector = 'a[href], area[href], ' + linkAttributes.slice(1).map(a => `[${a}]`).join(', ');
 
   function record(value, label, inNav, source) {
     if (value instanceof URL) value = value.href;
@@ -30,15 +48,21 @@
       .replace(/\s+/g, ' ').trim().slice(0, 160);
   }
 
-  function scan() {
-    const selector = 'a[href], area[href], [data-href], [data-url], [data-link], [data-link-url]';
-    for (const el of document.querySelectorAll(selector)) {
+  function scanRoot(root) {
+    for (const el of root.querySelectorAll(linkSelector)) {
       for (const attr of linkAttributes) {
         const value = el.getAttribute(attr);
         if (!value || (attr !== 'href' && /^(?:true$|false$|null$|undefined$|\{|\[)/i.test(value.trim()))) continue;
         record(value, labelFor(el), !!el.closest(navSelector), 'rendered_link');
       }
     }
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) scanRoot(host.shadowRoot);
+    }
+  }
+
+  function scan() {
+    scanRoot(document);
   }
 
   // Capture the destination while keeping the original page available for the next card.
@@ -50,6 +74,14 @@
     if (!value || value === 'about:blank') return originalOpen.call(this, 'about:blank', ...args);
     record(value, activeLabel, true, 'card_navigation');
     return null;
+  };
+  const originalAnchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (probing && isRealAnchor(this)) {
+      record(this.getAttribute('href'), activeLabel || labelFor(this), true, 'card_navigation');
+      return;
+    }
+    return originalAnchorClick.apply(this, arguments);
   };
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
@@ -63,6 +95,12 @@
     if (!event.formData) record(event.destination.url, activeLabel, true, 'card_navigation');
     if (event.cancelable) event.preventDefault();
   });
+
+  function isRealAnchor(anchor) {
+    if (!anchor) return false;
+    const raw = (anchor.getAttribute('href') || '').trim();
+    return raw !== '' && !/^(?:#|javascript:)/i.test(raw);
+  }
 
   window.__siteSpiderDiscovery = {
     async collect(ms) {
@@ -79,12 +117,17 @@
           const state = [root.scrollHeight, root.scrollTop, links.size].join('/');
           if (state !== lastState) stableSince = performance.now();
           lastState = state;
-          if (performance.now() - start >= 4000 && performance.now() - stableSince >= 1400) break;
+          if (performance.now() - start >= 1800 && performance.now() - stableSince >= 900) break;
         }
-        await pause(300);
+        await pause(180);
       } while (performance.now() - start < ms);
       scan();
       window.scrollTo({top: initialY, behavior: 'instant'});
+      return [...links.values()];
+    },
+
+    scan() {
+      scan();
       return [...links.values()];
     },
 
@@ -92,25 +135,38 @@
       probing = true;
       const start = performance.now();
       const targets = new Set();
-      for (const el of document.querySelectorAll(cards)) {
-        if (el.closest('form, [contenteditable="true"], [download]')) continue;
+      const addCandidate = el => {
+        if (el.closest(ignoreProbeSelector)) return;
         const anchor = el.closest('a[href]') || el.querySelector('a[href]');
-        if (anchor && !/^(?:#|javascript:|$)/i.test(anchor.getAttribute('href').trim())) continue;
-        const target = el.querySelector('.view-list-title, .card-title, .category-title') || el;
-        if (target.getClientRects().length && !target.closest('[disabled], [aria-disabled="true"]')) {
-          targets.add(target);
+        if (isRealAnchor(anchor)) return;
+        const target = el.querySelector('.view-list-title, .card-title, .category-title, .offer-link') || el;
+        if (target.closest(ignoreProbeSelector)) return;
+        if (!target.getClientRects().length) return;
+        for (const existing of targets) {
+          if (existing === target || existing.contains(target) || target.contains(existing)) return;
+        }
+        targets.add(target);
+      };
+      for (const el of document.querySelectorAll(cards)) {
+        addCandidate(el);
+      }
+      if (targets.size < 60) {
+        for (const el of document.querySelectorAll(pointerCardSelector)) {
+          if (targets.size >= 80) break;
+          if (el.closest(ignoreProbeSelector)) continue;
+          if (getComputedStyle(el).cursor === 'pointer') addCandidate(el);
         }
       }
       let count = 0;
       for (const target of targets) {
-        if (count >= 40 || performance.now() - start >= ms) break;
+        if (count >= 60 || performance.now() - start >= ms) break;
         if (!target.isConnected || typeof target.click !== 'function') continue;
         count++;
         activeLabel = labelFor(target);
         target.click();
-        await pause(90);
+        await pause(35);
       }
-      await pause(200);
+      await pause(150);
       scan();
       return [...links.values()];
     },

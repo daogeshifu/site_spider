@@ -100,6 +100,7 @@ class TaskSnapshot:
     pending_structure: int = 0
     pending_detail: int = 0
     failed_pages: int = 0
+    js_incomplete_pages: int = 0
     l1_count: int = 0
     l2_count: int = 0
     l3_count: int = 0

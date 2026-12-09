@@ -13,7 +13,7 @@ from urllib.robotparser import RobotFileParser
 
 from .adapters import HuaweiCommunityAdapter
 from .config import AppConfig
-from .discovery import PageDiscovery
+from .discovery import AssetCache, PageDiscovery
 from .exporter import build_summary_xlsx_name, export_store
 from .http_client import CrawlStoppedError, HttpResponse, ResilientHttpClient
 from .models import CrawlRequest, LogEntry, TaskSnapshot, local_now_hms, utc_now_iso
@@ -95,8 +95,12 @@ class SiteCrawler:
         self._robots: RobotFileParser | None = None
         self._thread: threading.Thread | None = None
 
-        self._render_slots = threading.BoundedSemaphore(min(2, max(req.workers, 1)))
+        self._render_slots = threading.BoundedSemaphore(min(3, max(req.workers, 1)))
         self._render_unavailable = threading.Event()
+        self._render_session = renderer.BrowserSession()
+        self._render_asset_cache = AssetCache()
+        self._rendered_urls: set[str] = set()
+        self._incomplete_js_urls: set[str] = set()
         self._render_agent = Agent(app_config.user_agent, "站点链接发现", app_config.user_agent,
                                    page_headers=(("Accept-Language", app_config.accept_language),))
         self._render_robots = RobotsPolicy(self._render_agent, req.timeout) if req.respect_robots else None
@@ -147,6 +151,7 @@ class SiteCrawler:
             phase = self._phase
             current_url = self._current_url
             adapter_name = self._adapter_name
+            js_incomplete = len(self._incomplete_js_urls)
             error_msg = self._error_message
             started_at = self._started_at
             finished_at = self._finished_at
@@ -206,6 +211,7 @@ class SiteCrawler:
             started_at=started_at,
             finished_at=finished_at,
             error_message=error_msg,
+            js_incomplete_pages=js_incomplete,
             by_page_type=stats["by_page_type"],
             by_host=stats["by_host"],
             exported_files=exported_files,
@@ -321,7 +327,10 @@ class SiteCrawler:
         """Thread-safe on-demand or automatic export to output/<domain>/."""
         with self._export_lock:
             cur_total = self.store.get_stats()["discovered_urls"]
+            with self._state_lock:
+                js_incomplete = len(self._incomplete_js_urls)
             extra_meta = {
+                "js_incomplete_pages": js_incomplete,
                 "task_id": self.task_id,
                 "scope": self.policy.scope,
                 "scope_description": self.policy.description,
@@ -423,18 +432,32 @@ class SiteCrawler:
         return row
 
     def _discover_rendered_links(self, response: HttpResponse) -> list[ExtractedLink]:
-        if self._render_unavailable.is_set():
-            return []
         with self._render_slots:
             self._wait_if_paused()
             if self._render_unavailable.is_set():
+                with self._state_lock:
+                    self._incomplete_js_urls.add(response.url)
                 return []
             cfg = self.app_config
-            with network.use_options(allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
-                                     http_proxy=cfg.http_proxy, https_proxy=cfg.https_proxy):
-                result = renderer.capture(response.url, self._render_agent, self._render_robots,
-                                          self.req.timeout, discovery=PageDiscovery(response))
+            with (
+                network.use_options(
+                    allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
+                    http_proxy=cfg.http_proxy,
+                    https_proxy=cfg.https_proxy,
+                ),
+                renderer.use_session(self._render_session),
+            ):
+                result = renderer.capture(
+                    response.url,
+                    self._render_agent,
+                    self._render_robots,
+                    self.req.timeout,
+                    discovery=PageDiscovery(response, asset_cache=self._render_asset_cache),
+                )
             self._wait_if_paused()
+            if result["status"] != "passed":
+                with self._state_lock:
+                    self._incomplete_js_urls.add(response.url)
             if result["status"] == "skipped":
                 if not self._render_unavailable.is_set():
                     self._render_unavailable.set()
@@ -515,10 +538,16 @@ class SiteCrawler:
 
         if 200 <= resp.status < 400 and is_html and resp.body:
             html_text = resp.text()
-            parsed = parse_html_page(html_text, final_url)
+            parsed = parse_html_page(html_text, final_url, discover_components=self.req.discover_js_links)
             title = parsed.best_title
             if self.req.discover_js_links and parsed.has_javascript and self.policy.allows(final_url):
-                parsed.links.extend(self._discover_rendered_links(resp))
+                should_render = False
+                with self._state_lock:
+                    if final_url not in self._rendered_urls:
+                        self._rendered_urls.add(final_url)
+                        should_render = True
+                if should_render:
+                    parsed.links.extend(self._discover_rendered_links(resp))
 
             seen_on_page: set[str] = set()
             next_depth = depth + 1
@@ -587,6 +616,9 @@ class SiteCrawler:
                         }
                     )
 
+            component_count = sum(row["source"] == "component_link" for row in url_rows_to_upsert)
+            if component_count:
+                self.log("INFO", f"组件配置补充发现 {component_count} 个范围内链接：{final_url}")
             js_count = sum(row["source"] in ("rendered_link", "card_navigation") for row in url_rows_to_upsert)
             if js_count:
                 self.log("INFO", f"JS 补充发现 {js_count} 个目录范围内链接：{final_url}")
@@ -658,7 +690,9 @@ class SiteCrawler:
         for sm in (extra_sitemaps or []):
             if sm not in sitemap_candidates:
                 sitemap_candidates.insert(0, sm)
+        guessed_fallback_added = False
         if not sitemap_candidates:
+            guessed_fallback_added = True
             sitemap_candidates.extend(
                 guess_default_sitemaps(self.policy.entry_url, self.policy.subpath_prefix)
             )
@@ -668,7 +702,15 @@ class SiteCrawler:
         total_urls_added = 0
         max_sitemaps = 80
 
-        while queue_sm and len(visited_sitemaps) < max_sitemaps:
+        while len(visited_sitemaps) < max_sitemaps:
+            if not queue_sm:
+                if total_urls_added == 0 and not guessed_fallback_added:
+                    guessed_fallback_added = True
+                    for cand in guess_default_sitemaps(self.policy.entry_url, self.policy.subpath_prefix):
+                        if cand not in visited_sitemaps:
+                            queue_sm.append(cand)
+                if not queue_sm:
+                    break
             if self._stop_event.is_set():
                 raise CrawlStoppedError("Task stopped")
             self._wait_if_paused()
@@ -1019,6 +1061,8 @@ class SiteCrawler:
             self.log("ERROR", f"抓取任务发生未预期错误: {exc}")
             self._emit_snapshot(force=True)
             return
+        finally:
+            self._render_session.close()
 
         # Phase 3: Final Export to Single-Domain Folder
         self._set_phase("exporting")
@@ -1057,6 +1101,10 @@ class SiteCrawler:
         self._emit_snapshot()
 
     def close(self) -> None:
+        try:
+            self._render_session.close()
+        except Exception:
+            pass
         try:
             self.store.close()
         except Exception:

@@ -41,6 +41,10 @@ _OPTIONS: contextvars.ContextVar[NetworkOptions] = contextvars.ContextVar(
 )
 
 
+def current_options() -> NetworkOptions:
+    return _OPTIONS.get()
+
+
 @contextmanager
 def use_options(
     *,
@@ -117,6 +121,7 @@ def public_url(value: str) -> str:
 class Response(HttpResponse):
     request_headers: dict[str, str]
     truncated: bool
+    raw_headers: tuple[tuple[str, str], ...] = ()
 
     def text(self) -> str:
         if "charset=" not in self.content_type.lower():
@@ -226,9 +231,19 @@ def request(url: str, headers: dict[str, str], timeout: float, limit: int,
             req_headers = sent
         conn.request(method, target, headers=req_headers, body=body)
         with conn.getresponse() as response:
-            fields = {k.lower(): v for k, v in response.getheaders()}
+            raw_fields = tuple((k.lower(), v) for k, v in response.getheaders())
+            fields = dict(raw_fields)
             data, truncated = _body(response, limit)
-            return Response(url, response.status, fields.get("content-type", ""), data, fields, sent, truncated)
+            return Response(
+                url,
+                response.status,
+                fields.get("content-type", ""),
+                data,
+                fields,
+                sent,
+                truncated,
+                raw_fields,
+            )
     except (OSError, http.client.HTTPException, zlib.error) as exc:
         raise FetchError(f"未能读取网页响应（{exc}）。") from exc
     finally:

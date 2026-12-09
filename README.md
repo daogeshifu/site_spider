@@ -80,9 +80,9 @@ python3 run.py --open
 
 ### 全站抓取的 JS 链接发现
 
-「高级设置 → 发现 JS 异步链接与分类卡片」默认开启。含脚本的 HTML 页面会在 Chromium 中执行，等待异步内容并滚动触发懒加载。对没有普通链接的分类卡片，系统在隔离页面中识别新窗口、当前页导航和前端路由的目标地址，并按任务的目录、深度与 URL 去重规则继续抓取。URL 明细的来源列用 `rendered_link` 和 `card_navigation` 标记这两种发现方式。
+「高级设置 → 发现 JS 异步链接与分类卡片」默认开启。爬虫先从 HTML 的组件配置中提取分类卡片的跳转地址，再用 Chromium 执行页面脚本、等待异步内容并滚动触发懒加载。对没有普通链接的分类卡片，系统在隔离页面中识别新窗口、当前页导航和前端路由的目标地址，并按任务的目录、深度与 URL 去重规则继续抓取。URL 明细的来源列分别用 `component_link`、`rendered_link` 和 `card_navigation` 标记组件配置、渲染后的链接和卡片跳转。
 
-例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」和「基于缓存补充抓取」即可从现有商城入口重新发现链接。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值；环境变量为 `DISCOVER_JS_LINKS`。此功能需要 Playwright 和 Chromium。轻量部署缺少浏览器时，任务会记录提醒并继续解析 HTML 和 Sitemap。
+例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」和「基于缓存补充抓取」即可从现有商城入口重新发现链接。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值，环境变量为 `DISCOVER_JS_LINKS`。执行页面脚本需要 Playwright 和 Chromium。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接。运行概览会单独显示 JS 未完整渲染的页数。
 
 ### 单页爬虫模拟
 

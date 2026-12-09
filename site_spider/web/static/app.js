@@ -403,6 +403,10 @@
     els.progressTrack.removeAttribute("aria-valuetext");
   }
 
+  function fetchStatusText(failed, incomplete) {
+    return `抓取失败 ${formatNumber(failed || 0)}` + (incomplete ? ` · JS 未完整渲染 ${formatNumber(incomplete)} 页` : "");
+  }
+
   function renderSnapshot(snap, selectTask = false) {
     if (!snap) return;
     state.latestSnapshot = snap;
@@ -443,7 +447,7 @@
         : "";
     els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(snap.sitemap_urls)}${addedTxt}`;
     els.kpiCrawled.textContent = formatNumber(snap.crawled_pages);
-    els.kpiFailedSub.textContent = `失败: ${formatNumber(snap.failed_pages)}`;
+    els.kpiFailedSub.textContent = fetchStatusText(snap.failed_pages, snap.js_incomplete_pages);
     els.kpiStructure.textContent = formatNumber(snap.structure_urls);
     els.kpiLevelsSub.textContent = `L1: ${snap.l1_count} · L2: ${snap.l2_count} · L3: ${snap.l3_count}`;
     els.kpiDetail.textContent = formatNumber(snap.detail_urls);
@@ -790,6 +794,7 @@
           refreshTree();
           refreshUrlsTable();
           refreshDomainHistory();
+          updateScopePreview();
           disconnectStream();
         }
       });
@@ -829,6 +834,7 @@
           refreshTree();
           refreshUrlsTable();
           refreshDomainHistory();
+          updateScopePreview();
           disconnectStream();
         }
       } catch (_) {
@@ -973,7 +979,7 @@
       els.kpiDiscovered.textContent = formatNumber(st.discovered_urls || sum.total_unique_urls || 0);
       els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(st.sitemap_urls || 0)}`;
       els.kpiCrawled.textContent = formatNumber(st.crawled_pages || sum.crawled_pages || 0);
-      els.kpiFailedSub.textContent = `失败: ${formatNumber(st.failed_pages || 0)}`;
+      els.kpiFailedSub.textContent = fetchStatusText(st.failed_pages, sum.js_incomplete_pages);
       els.kpiStructure.textContent = formatNumber(st.structure_urls || sum.structure_urls || 0);
       els.kpiLevelsSub.textContent = `L1: ${st.l1_count || sum.l1_count || 0} · L2: ${st.l2_count || sum.l2_count || 0} · L3: ${st.l3_count || sum.l3_count || 0}`;
       els.kpiDetail.textContent = formatNumber(st.detail_urls || sum.detail_urls || 0);

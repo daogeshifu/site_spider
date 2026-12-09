@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from pathlib import Path
+import threading
+import time
 from urllib.parse import urlsplit
 
 from .http_client import HttpResponse
@@ -13,10 +16,114 @@ from .simulation import network
 
 INIT_SCRIPT = Path(__file__).with_suffix(".js")
 
+_SKIP_REQUEST_HEADERS = {
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "proxy-authorization",
+    "proxy-connection",
+    "content-length",
+    "accept-encoding",
+    "user-agent",
+}
+_STANDARD_TITLE_HEADERS = {
+    "accept",
+    "accept-language",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "content-type",
+    "cookie",
+    "origin",
+    "range",
+    "referer",
+    "x-requested-with",
+}
+_CACHEABLE_RESOURCE_TYPES = {"Script", "Stylesheet"}
+
+
+class SkippedResourceError(network.FetchError):
+    """Resource intentionally skipped by discovery rules (not a page failure)."""
+
+
+class AssetCache:
+    """Thread-safe bounded LRU cache for static JS/CSS assets shared across a crawl run."""
+
+    def __init__(
+        self,
+        max_entries: int = 400,
+        max_bytes: int = 48 * 1024 * 1024,
+        max_item_bytes: int = 4 * 1024 * 1024,
+    ) -> None:
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self.max_item_bytes = max_item_bytes
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, network.Response] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, url: str) -> network.Response | None:
+        with self._lock:
+            cached = self._items.get(url)
+            if cached is None:
+                return None
+            self._items.move_to_end(url)
+            return cached
+
+    def put(self, url: str, response: network.Response) -> None:
+        if response.status != 200 or response.truncated:
+            return
+        size = len(response.body)
+        if size > self.max_item_bytes:
+            return
+        cache_control = response.headers.get("cache-control", "").lower()
+        if "no-store" in cache_control or "set-cookie" in response.headers:
+            return
+        with self._lock:
+            existing = self._items.pop(url, None)
+            if existing is not None:
+                self._total_bytes -= len(existing.body)
+            while self._items and (
+                len(self._items) >= self.max_entries or self._total_bytes + size > self.max_bytes
+            ):
+                _, evicted = self._items.popitem(last=False)
+                self._total_bytes -= len(evicted.body)
+            self._items[url] = response
+            self._total_bytes += size
+
+
+def _merge_request_headers(
+    base_headers: dict[str, str],
+    raw_headers: dict[str, str],
+    *,
+    allow_custom: bool,
+) -> dict[str, str]:
+    merged = dict(base_headers)
+    lower_keys = {k.lower(): k for k in merged}
+    for name, value in raw_headers.items():
+        if not name or value is None:
+            continue
+        lower = name.lower()
+        if lower in _SKIP_REQUEST_HEADERS or lower.startswith(":") or lower.startswith("sec-"):
+            continue
+        if not allow_custom and lower not in ("content-type", "access-control-request-method", "access-control-request-headers", "x-requested-with"):
+            continue
+        existing = lower_keys.get(lower)
+        if existing and existing != name:
+            merged.pop(existing, None)
+        canonical = name.title() if lower in _STANDARD_TITLE_HEADERS else name
+        merged[canonical] = value
+        lower_keys[lower] = canonical
+    return merged
+
 
 class PageDiscovery:
-    def __init__(self, document: HttpResponse):
+    def __init__(self, document: HttpResponse, *, asset_cache: AssetCache | None = None):
         self.document = document
+        self.asset_cache = asset_cache
         self.probing = False
         self.links: list[dict] = []
         self.navigation_urls: set[str] = set()
@@ -27,6 +134,11 @@ class PageDiscovery:
         host = urlsplit(address).hostname or ""
         origin = urlsplit(self.document.url).hostname or ""
         return extract_registrable_domain(host) == extract_registrable_domain(origin)
+
+    def get_cached_resource(self, url: str, method: str, resource_type: str) -> network.Response | None:
+        if self.asset_cache is None or method != "GET" or resource_type not in _CACHEABLE_RESOURCE_TYPES:
+            return None
+        return self.asset_cache.get(url)
 
     def observe_navigation(self, request):
         # A popup's first request may arrive before Chromium attaches a frame to it.
@@ -43,22 +155,38 @@ class PageDiscovery:
     async def load_resource(self, url: str, request: dict, resource_type: str, headers: dict,
                             timeout: float, is_main: bool) -> network.Response:
         if self.probing:
-            raise network.FetchError("卡片探测期间不发送资源请求")
+            raise SkippedResourceError("卡片探测期间不发送资源请求")
         if is_main:
             # Render the exact HTTP response that the crawler just parsed.
             doc = self.document
             return network.Response(url, doc.status, doc.content_type, doc.body, doc.headers, headers, False)
         method = request["method"]
         limit = 8 * 1024 * 1024
+        same_site = self.allows_page_data(url)
+        raw_req_headers = request.get("headers") or {}
         if method == "GET":
-            return await asyncio.to_thread(network.get, url, headers, timeout, limit)
-        if method not in ("POST", "OPTIONS") or not self.allows_page_data(url):
-            raise network.FetchError("跳过非页面数据请求")
-        if resource_type not in ("XHR", "Fetch", "Preflight"):
-            raise network.FetchError("跳过非页面数据请求")
-        for name, value in request.get("headers", {}).items():
-            if name.lower() in ("content-type", "access-control-request-method", "access-control-request-headers"):
-                headers[name.title()] = value
+            cached = self.get_cached_resource(url, method, resource_type)
+            if cached is not None:
+                return cached
+            req_headers = _merge_request_headers(headers, raw_req_headers, allow_custom=same_site)
+            started = time.monotonic()
+            try:
+                resp = await asyncio.to_thread(network.get, url, req_headers, timeout, limit)
+            except network.FetchError:
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 2.0 or self.probing:
+                    raise
+                await asyncio.sleep(0.1)
+                resp = await asyncio.to_thread(network.get, url, req_headers, remaining, limit)
+            if self.asset_cache is not None and resource_type in _CACHEABLE_RESOURCE_TYPES:
+                self.asset_cache.put(url, resp)
+            return resp
+        if method not in ("POST", "OPTIONS") or not same_site:
+            raise SkippedResourceError("跳过非页面数据请求")
+        allowed_types = ("XHR", "Fetch", "Preflight", "Other") if method == "OPTIONS" else ("XHR", "Fetch", "Preflight")
+        if resource_type not in allowed_types:
+            raise SkippedResourceError("跳过非页面数据请求")
+        req_headers = _merge_request_headers(headers, raw_req_headers, allow_custom=True)
         body = request.get("postData", "").encode()
         if not body and request.get("postDataEntries"):
             chunks = [entry.get("bytes", "") for entry in request["postDataEntries"]]
@@ -67,7 +195,7 @@ class PageDiscovery:
             body = b"".join(base64.b64decode(chunk, validate=True) for chunk in chunks)
         if len(body) > 128_000 or (request.get("hasPostData") and not body):
             raise network.FetchError("页面数据请求超出读取范围")
-        return await asyncio.to_thread(network.request, url, headers, timeout, limit,
+        return await asyncio.to_thread(network.request, url, req_headers, timeout, limit,
                                        method=method, body=body or None)
 
     async def collect(self, page, timeout: float) -> list[dict]:
@@ -78,13 +206,17 @@ class PageDiscovery:
         self.links = await page.evaluate("ms => window.__siteSpiderDiscovery.collect(ms)", wait_ms)
         # Scrolling can start one more batch of script or catalogue requests.
         try:
-            await page.wait_for_load_state("networkidle", timeout=min(2500, int(timeout * 150)))
+            await page.wait_for_load_state("networkidle", timeout=min(1500, max(400, int(timeout * 100))))
         except BrowserTimeout:
+            pass
+        try:
+            self.links = await page.evaluate("() => window.__siteSpiderDiscovery.scan()")
+        except Error:
             pass
         self.probing = True
         try:
             self.links = await page.evaluate("ms => window.__siteSpiderDiscovery.probe(ms)",
-                                             max(300, min(4500, int(timeout * 300))))
+                                             max(300, min(3200, int(timeout * 200))))
         except Error:
             pass
         return self.result_links()

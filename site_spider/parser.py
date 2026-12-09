@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gzip
+import json
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -19,6 +21,20 @@ NAV_HINT_RE = re.compile(
 )
 WHITESPACE_RE = re.compile(r"\s+")
 SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+COMPONENT_LINK_FIELDS = {
+    "linkurl", "jumpurl", "jumplink", "jumpapplink", "weblink", "applink",
+    "imagelink", "href", "pchref", "mobilehref", "activityurl", "targeturl",
+    "redirecturl", "pageurl", "pagelink", "detailurl", "moreurl",
+    "ctaurl", "ctalink", "btnurl", "buttonurl", "bannerlink", "bannerurl",
+    "cardurl", "cardlink",
+}
+GENERIC_COMPONENT_LINK_FIELDS = {"url", "link"}
+DIRECT_LINK_DATA_ATTRS = {
+    "data-href", "data-url", "data-link", "data-link-url",
+    "data-pc-href", "data-mobile-href", "data-jump-url", "data-jump-link", "data-target-url",
+}
+EMBEDDED_ANCHOR_RE = re.compile(r"""<a\b[^>]*?\bhref\s*=\s*["']([^"'<>]+)["']""", re.IGNORECASE)
+_ASSET_PATH_MARKERS = ("/dam/", "/content/dam/", "/assets/", "/static/", "/images/", "/img/")
 
 
 @dataclass
@@ -45,6 +61,56 @@ class ParsedPage:
         return (self.title or self.h1 or "").strip()
 
 
+def _is_generic_nav_url(value: str) -> bool:
+    cleaned = value.strip()
+    low = cleaned.lower()
+    if not (low.startswith("http://") or low.startswith("https://") or low.startswith("/")):
+        return False
+    return not any(marker in low for marker in _ASSET_PATH_MARKERS)
+
+
+def _component_links(tag: str, attrs: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Read explicit navigation fields from HTML-decoded component attributes."""
+    if tag == "input" and attrs.get("type", "").lower() == "hidden":
+        name = (attrs.get("id") or attrs.get("name") or "").lower()
+        if name.endswith(("pagelink", "pageurl")):
+            yield attrs.get("value", ""), ""
+    for key, raw in attrs.items():
+        if not key.startswith("data-") or len(raw) > 2_000_000:
+            continue
+        value = raw.lstrip()
+        if key in DIRECT_LINK_DATA_ATTRS and value and not value.startswith(("{", "[")):
+            if not re.match(r"^(?:true|false|null|undefined)$", value.strip(), re.I):
+                label = attrs.get("aria-label") or attrs.get("title") or ""
+                yield value, label
+            continue
+        if not value.startswith(("{", "[")):
+            continue
+        try:
+            nodes = [json.loads(value)]
+        except (ValueError, RecursionError):
+            continue
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, list):
+                nodes.extend(reversed(node))
+            elif isinstance(node, dict):
+                label = node.get("title") or node.get("label") or node.get("name") or ""
+                label_str = label if isinstance(label, str) else ""
+                for field, child in node.items():
+                    if isinstance(child, (dict, list)):
+                        nodes.append(child)
+                    elif isinstance(child, str) and child:
+                        low_field = field.lower()
+                        if low_field in COMPONENT_LINK_FIELDS:
+                            yield child, label_str
+                        elif low_field in GENERIC_COMPONENT_LINK_FIELDS and _is_generic_nav_url(child):
+                            yield child, label_str
+                        elif "<a" in child.lower() and "href" in child.lower():
+                            for match in EMBEDDED_ANCHOR_RE.finditer(child):
+                                yield match.group(1), label_str
+
+
 class _StructureHTMLParser(HTMLParser):
     """Fast, fault-tolerant stdlib HTMLParser that distinguishes navigation links from body links."""
 
@@ -53,8 +119,10 @@ class _StructureHTMLParser(HTMLParser):
         "link", "meta", "param", "source", "track", "wbr",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, discover_components: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self.discover_components = discover_components
+        self.component_links: list[ExtractedLink] = []
         self.title_parts: list[str] = []
         self.h1_parts: list[str] = []
         self.description: str = ""
@@ -78,6 +146,18 @@ class _StructureHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+
+        if self.discover_components:
+            for href, label in _component_links(t, attr_map):
+                href = href.strip()
+                # A bare CMS action name (e.g. OfferSubscribe) needs browser evidence.
+                if len(href) > 8192 or not any(marker in href for marker in ("/", ".", "?")):
+                    continue
+                if not re.search(r"[\s{}<>]", href):
+                    self.component_links.append(ExtractedLink(
+                        href, label[:160], in_nav=self._nav_depth > 0, in_footer=self._footer_depth > 0,
+                        source="component_link",
+                    ))
 
         if t == "script":
             kind = attr_map.get("type", "").lower().split(";")[0].strip()
@@ -181,9 +261,9 @@ class _StructureHTMLParser(HTMLParser):
             self._current_a_text.append(data)
 
 
-def parse_html_page(html: str, page_url: str) -> ParsedPage:
+def parse_html_page(html: str, page_url: str, *, discover_components: bool = False) -> ParsedPage:
     """Parse title, canonical, and links (preserving navigation hints) from HTML."""
-    parser = _StructureHTMLParser()
+    parser = _StructureHTMLParser(discover_components)
     try:
         parser.feed(html)
         parser.close()
@@ -202,7 +282,7 @@ def parse_html_page(html: str, page_url: str) -> ParsedPage:
         description=desc,
         canonical_url=canonical,
         base_href=base_href,
-        links=parser.links,
+        links=parser.links + parser.component_links,
         has_javascript=parser.has_javascript,
     )
 
@@ -305,14 +385,24 @@ def parse_sitemap_bytes(raw_bytes: bytes, source_url: str = "") -> dict[str, Any
 
 
 def guess_default_sitemaps(entry_url: str, subpath_prefix: str = "/") -> list[str]:
-    """Candidate sitemap URLs to check if robots.txt doesn't declare any."""
+    """Candidate sitemap URLs to check if robots.txt doesn't declare any (including ancestor paths)."""
     parts = urlsplit(entry_url)
     origin = f"{parts.scheme}://{parts.netloc}"
-    candidates = [
-        f"{origin}/sitemap.xml",
-        f"{origin}/sitemap_index.xml",
-    ]
-    if subpath_prefix and subpath_prefix != "/":
-        clean_pref = subpath_prefix.rstrip("/")
-        candidates.insert(0, f"{origin}{clean_pref}/sitemap.xml")
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(url: str) -> None:
+        if url not in seen:
+            seen.add(url)
+            candidates.append(url)
+
+    path_ref = subpath_prefix if (subpath_prefix and subpath_prefix != "/") else (parts.path or "/")
+    segs = [s for s in path_ref.strip("/").split("/") if s]
+    # Probe from the deepest directory prefix up to parent directories (e.g. /de/offer/ -> /de/).
+    for depth in range(len(segs), 0, -1):
+        prefix = "/" + "/".join(segs[:depth])
+        _add(f"{origin}{prefix}/sitemap.xml")
+
+    _add(f"{origin}/sitemap.xml")
+    _add(f"{origin}/sitemap_index.xml")
     return candidates

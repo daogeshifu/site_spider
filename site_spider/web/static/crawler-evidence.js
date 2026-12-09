@@ -212,6 +212,7 @@ function contentEvidence(panel, result, render) {
     body.append(node('p', message, 'notice'));
   }
   if (request.network_idle_timed_out) body.append(node('p', '等待网络空闲超时，展示当时取得的 DOM。', 'notice'));
+  if (request.dom_content_loaded_timed_out) body.append(node('p', '页面脚本仍在加载，展示已取得的 DOM。', 'notice'));
   if (result.content_note) body.append(node('p', result.content_note, 'notice'));
   if (source === '' || (!render && request.size_bytes === 0)) {
     const empty = render ? emptyContent('渲染快照为空', '浏览器未记录到 DOM 源码。') : emptyContent('响应正文为空', '服务器返回了响应头，正文为 0 字节。');
