@@ -1,32 +1,59 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Site Spider 部署与启停管理脚本 (macOS / Linux 通用)
+# Site Spider 部署与启停管理脚本 (macOS / Linux 通用，支持宿主机进程与 Docker)
 #
-# 用法:
-#   ./desploy.sh start              启动服务（后台运行）
-#   ./desploy.sh stop               停止服务
-#   ./desploy.sh restart            重启服务
-#   ./desploy.sh status             查看运行状态与健康检查
-#   ./desploy.sh pull [branch]      拉取最新 Git 代码
-#   ./desploy.sh deploy [branch]    一键发布（拉取代码 + 更新依赖 + 重启服务）
-#   ./desploy.sh logs [n]           查看日志（不传 n 则 tail -f 实时跟踪）
-#   ./desploy.sh help               显示帮助信息
+# 宿主机进程模式用法:
+#   ./desploy.sh start                    启动服务（后台运行）
+#   ./desploy.sh stop                     停止服务
+#   ./desploy.sh restart                  重启服务
+#   ./desploy.sh status                   查看运行状态与健康检查
+#   ./desploy.sh pull [branch]            拉取最新 Git 代码
+#   ./desploy.sh deploy [branch]          一键发布（拉取代码 + 更新依赖 + 重启服务）
+#   ./desploy.sh logs [n]                 查看日志（不传 n 则 tail -f 实时跟踪）
+#
+# Docker 容器模式用法（推荐线上部署）:
+#   ./desploy.sh docker start [--no-build]            构建镜像并后台启动容器
+#   ./desploy.sh docker restart [--no-build|--no-cache] 重建镜像并重启容器（更新部署）
+#   ./desploy.sh docker deploy [branch] [--no-cache]  一键线上更新（Git 拉取 + 重建重启）
+#   ./desploy.sh docker stop                          停止容器
+#   ./desploy.sh docker down                          停止并移除容器（保留 output 数据）
+#   ./desploy.sh docker build [--no-cache]            单独构建镜像
+#   ./desploy.sh docker status                        查看容器状态与健康检查
+#   ./desploy.sh docker logs [n]                      查看容器日志（不传 n 则实时跟踪）
+#   ./desploy.sh docker help                          显示 Docker 模式帮助
+#
+#   ./desploy.sh help                     显示帮助信息
 #
 # 可选环境变量覆盖:
-#   PYTHON_BIN=/usr/bin/python3     指定 Python 解释器
-#   GIT_REMOTE=origin               指定 Git 远程名
-#   GIT_BRANCH=main                 指定默认拉取分支
-#   INSTALL_DEPS=1                  deploy 时自动执行 pip install -r requirements.txt
+#   PYTHON_BIN=/usr/bin/python3           指定 Python 解释器（宿主机模式）
+#   GIT_REMOTE=origin                     指定 Git 远程名
+#   GIT_BRANCH=main                       指定默认拉取分支
+#   INSTALL_DEPS=1                        宿主机 deploy 时自动 pip install -r requirements.txt
+#   INSTALL_PLAYWRIGHT=false              Docker 构建时跳过 Playwright/Chromium（轻量镜像）
 # ==============================================================================
 
 set -euo pipefail
 
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "${src}" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "${src}")" && pwd)"
+    src="$(readlink "${src}")"
+    [[ "${src}" != /* ]] && src="${dir}/${src}"
+  done
+  cd -P "$(dirname "${src}")" && pwd
+}
+
 APP_NAME="site_spider"
-APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(resolve_script_dir)"
 ENV_FILE="${APP_DIR}/.env"
 ENV_EXAMPLE="${APP_DIR}/.env.example"
 RUN_SCRIPT="${APP_DIR}/run.py"
 REQ_FILE="${APP_DIR}/requirements.txt"
+COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
+DOCKER_SERVICE="${DOCKER_SERVICE:-site_spider}"
+DOCKER_COMPOSE_CMD=()
 
 LOG_DIR="${APP_DIR}/logs"
 PID_FILE="${LOG_DIR}/${APP_NAME}.pid"
@@ -88,17 +115,83 @@ detect_python() {
   fi
 }
 
-get_app_host() { read_env_val "APP_HOST" "127.0.0.1"; }
-get_app_port() { read_env_val "APP_PORT" "8765"; }
+get_app_host() {
+  if [[ -n "${APP_HOST:-}" ]]; then
+    printf '%s' "${APP_HOST}"
+  else
+    read_env_val "APP_HOST" "127.0.0.1"
+  fi
+}
 
-get_probe_host() {
-  local host
-  host="$(get_app_host)"
-  if [[ "${host}" == "0.0.0.0" || "${host}" == "::" ]]; then
+get_app_port() {
+  if [[ -n "${APP_PORT:-}" ]]; then
+    printf '%s' "${APP_PORT}"
+  else
+    read_env_val "APP_PORT" "8765"
+  fi
+}
+
+get_docker_bind_host() {
+  if [[ -n "${DOCKER_BIND_HOST:-}" ]]; then
+    printf '%s' "${DOCKER_BIND_HOST}"
+  else
+    read_env_val "DOCKER_BIND_HOST" "0.0.0.0"
+  fi
+}
+
+get_docker_container_name() {
+  if [[ -n "${DOCKER_CONTAINER_NAME:-}" ]]; then
+    printf '%s' "${DOCKER_CONTAINER_NAME}"
+  else
+    read_env_val "DOCKER_CONTAINER_NAME" "site-spider"
+  fi
+}
+
+get_output_dir() {
+  if [[ -n "${OUTPUT_DIR:-}" ]]; then
+    printf '%s' "${OUTPUT_DIR}"
+  else
+    read_env_val "OUTPUT_DIR" "./output"
+  fi
+}
+
+normalize_docker_output_dir() {
+  local raw
+  raw="$(get_output_dir)"
+  if [[ -z "${raw}" ]]; then
+    printf './output'
+  elif [[ "${raw}" == /* || "${raw}" == ./* || "${raw}" == ../* ]]; then
+    printf '%s' "${raw}"
+  else
+    printf './%s' "${raw}"
+  fi
+}
+
+ensure_output_dir() {
+  local dir
+  dir="$(normalize_docker_output_dir)"
+  if [[ "${dir}" == /* ]]; then
+    mkdir -p "${dir}"
+  else
+    mkdir -p "${APP_DIR}/${dir#./}"
+  fi
+}
+
+to_probe_host() {
+  local host="$1"
+  if [[ "${host}" == "0.0.0.0" || "${host}" == "::" || -z "${host}" ]]; then
     printf '127.0.0.1'
   else
     printf '%s' "${host}"
   fi
+}
+
+get_probe_host() {
+  to_probe_host "$(get_app_host)"
+}
+
+get_docker_probe_host() {
+  to_probe_host "$(get_docker_bind_host)"
 }
 
 # ---------------- 进程管理辅助 ----------------
@@ -124,20 +217,37 @@ find_orphan_pids() {
   ps aux | awk -v script="${RUN_SCRIPT}" '$0 ~ script && $0 !~ /awk/ {print $2}' || true
 }
 
+http_probe() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --noproxy '*' --max-time 2 "${url}" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -q --no-proxy --timeout=2 -O /dev/null "${url}" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('${url}', timeout=2); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)" >/dev/null 2>&1
+    return $?
+  fi
+  return 2
+}
+
 health_check() {
-  local probe_host port url
+  local probe_host port url rc=0
   probe_host="$(get_probe_host)"
   port="$(get_app_port)"
   url="http://${probe_host}:${port}/api/config"
 
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "${url}" >/dev/null 2>&1
+  http_probe "${url}" && return 0 || rc=$?
+  if (( rc == 2 )); then
+    local py
+    py="$(detect_python)"
+    "${py}" -c "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('${url}', timeout=2); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)" >/dev/null 2>&1
     return $?
   fi
-
-  local py
-  py="$(detect_python)"
-  "${py}" -c "import urllib.request; urllib.request.urlopen('${url}', timeout=2)" >/dev/null 2>&1
+  return "${rc}"
 }
 
 # ---------------- 核心子命令 ----------------
@@ -347,14 +457,394 @@ cmd_logs() {
   fi
 }
 
+# ---------------- Docker 部署管理 ----------------
+detect_docker_compose() {
+  if ! command -v docker >/dev/null 2>&1; then
+    log_err "未检测到 docker 命令，请先安装 Docker: https://docs.docker.com/engine/install/"
+    exit 1
+  fi
+
+  if [[ ! -f "${COMPOSE_FILE}" ]]; then
+    log_err "未找到 Docker Compose 配置文件: ${COMPOSE_FILE}"
+    exit 1
+  fi
+
+  if docker compose version >/dev/null 2>&1; then
+    DOCKER_COMPOSE_CMD=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    DOCKER_COMPOSE_CMD=(docker-compose)
+  else
+    log_err "未检测到 docker compose 或 docker-compose，请先安装 Docker Compose 插件"
+    exit 1
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    log_err "无法连接 Docker 守护进程，请确认 Docker 服务已启动，或当前用户具备 docker 权限（必要时使用 sudo）"
+    exit 1
+  fi
+}
+
+run_docker_compose() {
+  local compose_output_dir
+  compose_output_dir="$(normalize_docker_output_dir)"
+  (
+    cd "${APP_DIR}"
+    OUTPUT_DIR="${compose_output_dir}" "${DOCKER_COMPOSE_CMD[@]}" -f "${COMPOSE_FILE}" "$@"
+  )
+}
+
+get_docker_container_id() {
+  local cid
+  cid="$(run_docker_compose ps -a -q "${DOCKER_SERVICE}" 2>/dev/null | head -n 1 || true)"
+  if [[ -z "${cid}" ]]; then
+    cid="$(docker ps -a --filter "name=^/$(get_docker_container_name)$" -q 2>/dev/null | head -n 1 || true)"
+  fi
+  printf '%s' "${cid}"
+}
+
+docker_health_check() {
+  local probe_host port url rc=0
+  probe_host="$(get_docker_probe_host)"
+  port="$(get_app_port)"
+  url="http://${probe_host}:${port}/api/config"
+
+  http_probe "${url}" && return 0 || rc=$?
+  if (( rc == 2 )); then
+    local cid
+    cid="$(get_docker_container_id)"
+    if [[ -n "${cid}" ]]; then
+      docker exec "${cid}" python -c "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/api/config', timeout=2); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)" >/dev/null 2>&1
+      return $?
+    fi
+  fi
+  return "${rc}"
+}
+
+wait_docker_healthy() {
+  local action_label="${1:-启动}"
+  local bind_host port output_dir cid running i=0
+  bind_host="$(get_docker_bind_host)"
+  port="$(get_app_port)"
+  output_dir="$(normalize_docker_output_dir)"
+
+  while (( i < 40 )); do
+    cid="$(get_docker_container_id)"
+    if [[ -n "${cid}" ]]; then
+      running="$(docker inspect -f '{{.State.Running}}' "${cid}" 2>/dev/null || echo false)"
+      if [[ "${running}" != "true" ]]; then
+        log_err "${APP_NAME} Docker 容器${action_label}失败，容器已退出。最近日志如下："
+        run_docker_compose logs --tail=40 "${DOCKER_SERVICE}" || true
+        exit 1
+      fi
+    fi
+
+    if docker_health_check; then
+      log_ok "${APP_NAME} Docker 服务${action_label}成功！"
+      log_ok "访问地址: http://${bind_host}:${port}/"
+      log_info "容器名称: $(get_docker_container_name)"
+      log_info "数据目录: ${output_dir} -> /app/output"
+      return 0
+    fi
+
+    sleep 0.5
+    (( i += 1 ))
+  done
+
+  cid="$(get_docker_container_id)"
+  running="$(docker inspect -f '{{.State.Running}}' "${cid}" 2>/dev/null || echo false)"
+  if [[ -n "${cid}" && "${running}" == "true" ]]; then
+    log_warn "${APP_NAME} Docker 容器已运行，但 HTTP 健康检查暂未响应，请执行 ./desploy.sh docker logs 查看日志"
+    return 0
+  fi
+
+  log_err "${APP_NAME} Docker 服务${action_label}超时失败"
+  run_docker_compose logs --tail=40 "${DOCKER_SERVICE}" || true
+  exit 1
+}
+
+cmd_docker_build() {
+  detect_docker_compose
+  ensure_env_file
+
+  log_info "正在构建 ${APP_NAME} Docker 镜像 (${COMPOSE_FILE}) ..."
+  if (( $# > 0 )); then
+    run_docker_compose build "$@" "${DOCKER_SERVICE}"
+  else
+    run_docker_compose build "${DOCKER_SERVICE}"
+  fi
+  log_ok "${APP_NAME} Docker 镜像构建完成"
+}
+
+cmd_docker_start() {
+  local no_build=0 no_cache=0 force_recreate=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-build)       no_build=1 ;;
+      --no-cache)       no_cache=1 ;;
+      --force-recreate) force_recreate=1 ;;
+      *)
+        log_err "docker start 不支持的参数: $1"
+        cmd_docker_help
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  detect_docker_compose
+  ensure_env_file
+  ensure_output_dir
+
+  local host_pid
+  if host_pid="$(get_running_pid)"; then
+    log_warn "检测到宿主机进程模式 ${APP_NAME} 正在运行 (PID=${host_pid})，若端口 $(get_app_port) 冲突请先执行 ./desploy.sh stop"
+  fi
+
+  log_info "正在启动 ${APP_NAME} Docker 服务 ..."
+  log_info "配置文件: ${COMPOSE_FILE}"
+  log_info "监听映射: $(get_docker_bind_host):$(get_app_port) -> container:8765"
+  log_info "输出挂载: $(normalize_docker_output_dir) -> /app/output"
+
+  local up_args=(up -d)
+  if (( force_recreate == 1 )); then
+    up_args+=(--force-recreate)
+  fi
+
+  if (( no_cache == 1 )); then
+    run_docker_compose build --no-cache "${DOCKER_SERVICE}"
+    run_docker_compose "${up_args[@]}" "${DOCKER_SERVICE}"
+  elif (( no_build == 1 )); then
+    up_args+=(--no-build)
+    run_docker_compose "${up_args[@]}" "${DOCKER_SERVICE}"
+  else
+    up_args+=(--build)
+    run_docker_compose "${up_args[@]}" "${DOCKER_SERVICE}"
+  fi
+
+  wait_docker_healthy "启动"
+}
+
+cmd_docker_restart() {
+  local no_build=0 no_cache=0 do_pull=0 pull_branch=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-build) no_build=1 ;;
+      --no-cache) no_cache=1 ;;
+      --pull)
+        do_pull=1
+        if (( $# > 1 )) && [[ "$2" != --* ]]; then
+          pull_branch="$2"
+          shift
+        fi
+        ;;
+      *)
+        log_err "docker restart 不支持的参数: $1"
+        cmd_docker_help
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  detect_docker_compose
+  ensure_env_file
+  ensure_output_dir
+
+  if (( do_pull == 1 )); then
+    cmd_pull "${pull_branch}"
+  fi
+
+  if (( no_build == 1 )); then
+    log_info "正在跳过构建并重建重启 ${APP_NAME} Docker 容器（将重新加载 .env 配置）..."
+    run_docker_compose up -d --no-build --force-recreate "${DOCKER_SERVICE}"
+  elif (( no_cache == 1 )); then
+    log_info "正在无缓存重新构建并重启 ${APP_NAME} Docker 容器 ..."
+    run_docker_compose build --no-cache "${DOCKER_SERVICE}"
+    run_docker_compose up -d --force-recreate "${DOCKER_SERVICE}"
+  else
+    log_info "正在重建最新镜像并更新重启 ${APP_NAME} Docker 容器 ..."
+    run_docker_compose up -d --build --force-recreate "${DOCKER_SERVICE}"
+  fi
+
+  wait_docker_healthy "重启/更新"
+}
+
+cmd_docker_deploy() {
+  local branch="${GIT_BRANCH}" no_cache=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-cache) no_cache=1 ;;
+      --*)
+        log_err "docker deploy 不支持的参数: $1"
+        cmd_docker_help
+        exit 1
+        ;;
+      *)
+        branch="$1"
+        ;;
+    esac
+    shift
+  done
+
+  detect_docker_compose
+  ensure_env_file
+  ensure_output_dir
+
+  log_info "========== 开始 Docker 一键线上部署 ${APP_NAME} =========="
+  cmd_pull "${branch}"
+  if (( no_cache == 1 )); then
+    cmd_docker_restart --no-cache
+  else
+    cmd_docker_restart
+  fi
+  log_ok "========== ${APP_NAME} Docker 部署完成 =========="
+}
+
+cmd_docker_stop() {
+  detect_docker_compose
+  ensure_env_file
+
+  log_info "正在停止 ${APP_NAME} Docker 容器 ..."
+  run_docker_compose stop "${DOCKER_SERVICE}"
+  log_ok "${APP_NAME} Docker 容器已停止"
+}
+
+cmd_docker_down() {
+  detect_docker_compose
+  ensure_env_file
+
+  log_info "正在停止并移除 ${APP_NAME} Docker 容器与网络 ..."
+  run_docker_compose down
+  log_ok "${APP_NAME} Docker 容器已移除（宿主机数据目录 $(normalize_docker_output_dir) 已保留）"
+}
+
+cmd_docker_status() {
+  detect_docker_compose
+  ensure_env_file
+
+  local bind_host port output_dir cid
+  bind_host="$(get_docker_bind_host)"
+  port="$(get_app_port)"
+  output_dir="$(normalize_docker_output_dir)"
+  cid="$(get_docker_container_id)"
+
+  if [[ -z "${cid}" ]]; then
+    log_warn "${APP_NAME} Docker 容器尚未创建"
+    echo "  配置文件 : ${COMPOSE_FILE}"
+    echo "  配置地址 : http://${bind_host}:${port}/"
+    echo "  数据目录 : ${output_dir} -> /app/output"
+    return 1
+  fi
+
+  local state_status running health_status image_name started_at cname
+  state_status="$(docker inspect -f '{{.State.Status}}' "${cid}" 2>/dev/null || echo 'unknown')"
+  running="$(docker inspect -f '{{.State.Running}}' "${cid}" 2>/dev/null || echo 'false')"
+  health_status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${cid}" 2>/dev/null || echo 'unknown')"
+  image_name="$(docker inspect -f '{{.Config.Image}}' "${cid}" 2>/dev/null || echo 'unknown')"
+  started_at="$(docker inspect -f '{{.State.StartedAt}}' "${cid}" 2>/dev/null || echo 'unknown')"
+  cname="$(docker inspect -f '{{.Name}}' "${cid}" 2>/dev/null | sed 's#^/##' || get_docker_container_name)"
+
+  if [[ "${running}" == "true" ]]; then
+    log_ok "${APP_NAME} Docker 容器正在运行"
+    echo "  容器名称 : ${cname}"
+    echo "  容器 ID  : ${cid:0:12}"
+    echo "  镜像     : ${image_name}"
+    echo "  运行状态 : ${state_status} (docker health: ${health_status})"
+    echo "  启动时间 : ${started_at}"
+    echo "  监听地址 : http://${bind_host}:${port}/"
+    echo "  数据目录 : ${output_dir} -> /app/output"
+    if docker_health_check; then
+      echo "  健康检查 : OK (/api/config 正常响应)"
+    else
+      echo "  健康检查 : WARN (容器运行中但 HTTP 探活失败)"
+    fi
+    return 0
+  else
+    log_warn "${APP_NAME} Docker 容器未运行"
+    echo "  容器名称 : ${cname}"
+    echo "  容器 ID  : ${cid:0:12}"
+    echo "  当前状态 : ${state_status}"
+    echo "  配置地址 : http://${bind_host}:${port}/"
+    echo "  数据目录 : ${output_dir} -> /app/output"
+    return 1
+  fi
+}
+
+cmd_docker_logs() {
+  detect_docker_compose
+  ensure_env_file
+
+  local lines="${1:-}"
+  if [[ -n "${lines}" ]]; then
+    run_docker_compose logs --tail="${lines}" "${DOCKER_SERVICE}"
+  else
+    log_info "正在实时查看 Docker 容器日志 (${DOCKER_SERVICE})，按 Ctrl+C 退出..."
+    run_docker_compose logs --tail=60 -f "${DOCKER_SERVICE}"
+  fi
+}
+
+cmd_docker_help() {
+  cat <<EOF
+Site Spider Docker 部署与管理命令 (desploy.sh docker)
+
+用法:
+  ./desploy.sh docker <子命令> [参数]
+
+子命令列表:
+  start [--no-build|--no-cache]            构建镜像并后台启动容器（自动初始化 .env）
+  restart [--no-build|--no-cache] [--pull] 重建最新镜像并强制重启容器（线上代码/.env 更新生效）
+  deploy [branch] [--no-cache]             一键线上发布：Git 拉取最新代码 -> 重建镜像 -> 重启容器
+  update [branch] [--no-cache]             deploy 的别名
+  stop                                     停止容器
+  down                                     停止并移除容器与网络（保留 output/ 持久化数据）
+  build [--no-cache]                       单独构建 Docker 镜像
+  status | ps                              查看容器状态、端口映射与 HTTP 健康检查
+  logs [lines]                             查看容器日志（不传行数则实时 -f 跟踪）
+  help                                     显示本帮助信息
+
+示例:
+  ./desploy.sh docker start
+  ./desploy.sh docker restart
+  ./desploy.sh docker restart --no-build
+  ./desploy.sh docker deploy main
+  ./desploy.sh docker status
+  ./desploy.sh docker logs 100
+  INSTALL_PLAYWRIGHT=false ./desploy.sh docker start
+EOF
+}
+
+cmd_docker() {
+  local sub="${1:-help}"
+  shift || true
+
+  case "${sub}" in
+    start)            cmd_docker_start "$@" ;;
+    restart)          cmd_docker_restart "$@" ;;
+    stop)             cmd_docker_stop "$@" ;;
+    down)             cmd_docker_down "$@" ;;
+    build)            cmd_docker_build "$@" ;;
+    deploy|update)    cmd_docker_deploy "$@" ;;
+    status|ps)        cmd_docker_status "$@" ;;
+    logs)             cmd_docker_logs "$@" ;;
+    help|-h|--help)   cmd_docker_help ;;
+    *)
+      log_err "未知 Docker 子命令: ${sub}"
+      echo ""
+      cmd_docker_help
+      exit 1
+      ;;
+  esac
+}
+
 cmd_help() {
   cat <<EOF
 Site Spider 部署与管理脚本 (desploy.sh)
 
 用法:
   ./desploy.sh <命令> [参数]
+  ./desploy.sh docker <子命令> [参数]
 
-命令列表:
+宿主机进程命令:
   start              后台启动 Site Spider Web 服务（读取 .env 配置）
   stop               优雅停止正在运行的服务
   restart            重启服务（stop + start）
@@ -362,15 +852,28 @@ Site Spider 部署与管理脚本 (desploy.sh)
   pull [branch]      拉取最新 Git 代码（默认当前分支）
   deploy [branch]    一键发布：拉取代码 -> 可选更新依赖 -> 重启服务
   logs [lines]       查看服务日志（不指定行数时持续 tail -f 滚动输出）
+
+Docker 容器命令（线上部署推荐）:
+  docker start       构建镜像并后台启动容器（自动初始化 .env 与 output/）
+  docker restart     重建镜像并重启容器（代码或 .env 更新后部署生效）
+  docker deploy [br] 一键线上更新：拉取 Git 代码 -> 重建镜像 -> 重启容器
+  docker stop        停止容器
+  docker down        停止并移除容器（保留 output/ 抓取数据）
+  docker build       单独构建 Docker 镜像（支持 --no-cache）
+  docker status      查看容器状态与 HTTP 健康检查
+  docker logs [n]    查看容器日志（不传 n 则实时跟踪）
+  docker help        查看 Docker 详细用法与参数说明
+
   help               显示本帮助信息
 
 示例:
   ./desploy.sh start
-  ./desploy.sh status
-  ./desploy.sh restart
-  ./desploy.sh pull main
+  ./desploy.sh docker start
+  ./desploy.sh docker restart
+  ./desploy.sh docker deploy main
+  ./desploy.sh docker status
   INSTALL_DEPS=1 ./desploy.sh deploy main
-  PYTHON_BIN=/usr/bin/python3 ./desploy.sh start
+  INSTALL_PLAYWRIGHT=false ./desploy.sh docker start
 EOF
 }
 
@@ -387,6 +890,7 @@ main() {
     pull)    cmd_pull "$@" ;;
     deploy)  cmd_deploy "$@" ;;
     logs)    cmd_logs "$@" ;;
+    docker)  cmd_docker "$@" ;;
     help|-h|--help) cmd_help ;;
     *)
       log_err "未知命令: ${action}"

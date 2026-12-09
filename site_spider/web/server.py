@@ -260,9 +260,16 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
 
             if path == "/api/crawler/test":
-                result = simulate(str(body.get("url") or ""), str(body.get("platform") or ""),
-                                  str(body["agent"]) if body.get("agent") is not None else None,
-                                  timeout=min(60, self.server.app_config.default_timeout))
+                cfg = self.server.app_config
+                result = simulate(
+                    str(body.get("url") or ""),
+                    str(body.get("platform") or ""),
+                    str(body["agent"]) if body.get("agent") is not None else None,
+                    timeout=min(60, cfg.default_timeout),
+                    allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
+                    http_proxy=cfg.http_proxy,
+                    https_proxy=cfg.https_proxy,
+                )
                 self._send_json({"ok": True, "result": result})
                 return
 

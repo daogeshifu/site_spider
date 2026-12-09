@@ -171,7 +171,187 @@ class TestCrawlerSimulation(unittest.TestCase):
     def test_invalid_input_does_not_make_requests(self, fetch):
         for payload in ({"platform": "unknown", "url": "example.org"},
                         {"platform": "openai", "agent": "wrong", "url": "example.org"},
+                        {"platform": "openai", "agent": "both", "url": "example.org"},
                         {"platform": "google", "url": "http://localhost/"},
                         {"platform": "bing", "url": "file:///test"}):
             self.assertEqual(call_route("/api/crawler/test", payload)[0], 400)
         fetch.assert_not_called()
+
+    def test_dual_device_profiles_for_google_bing_baidu(self):
+        status, catalog = call_route("/crawler-test")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog.count("PC / MB 双端"), 3)
+
+        for slug, token in (("google", "Googlebot"), ("bing", "bingbot"), ("baidu", "Baiduspider")):
+            platform = BY_ID[slug]
+            self.assertTrue(platform.has_dual_device)
+            desktop, mobile = platform.dual_agents()
+            self.assertEqual(desktop.token, token)
+            self.assertEqual(mobile.token, token)
+            self.assertFalse(desktop.mobile)
+            self.assertTrue(mobile.mobile)
+            self.assertNotIn("Mobile", desktop.user_agent)
+            self.assertIn("Mobile", mobile.user_agent)
+            self.assertEqual(desktop.viewport, {"width": 1280, "height": 800})
+            self.assertEqual(mobile.viewport, {"width": 412, "height": 915})
+            self.assertIs(platform.agent("pc"), desktop)
+            self.assertIs(platform.agent("mb"), mobile)
+            self.assertIs(platform.agent(desktop.id), desktop)
+            self.assertIs(platform.agent(mobile.id), mobile)
+            self.assertIsNotNone(platform.agent(token))
+
+            pc_render = platform.render_for(desktop)
+            mb_render = platform.render_for(mobile)
+            self.assertFalse(pc_render.mobile)
+            self.assertTrue(mb_render.mobile)
+            self.assertNotIn("Mobile", pc_render.user_agent)
+            self.assertIn("Mobile", mb_render.user_agent)
+
+            status, default_page = call_route(f"/crawler-test/{slug}")
+            self.assertEqual(status, 200)
+            self.assertIn('<option value="both" selected', default_page)
+            self.assertIn(f'value="{desktop.id}"', default_page)
+            self.assertIn(f'value="{mobile.id}"', default_page)
+
+            status, pc_page = call_route(f"/crawler-test/{slug}?agent={desktop.id}")
+            self.assertEqual(status, 200)
+            self.assertIn(f'<option value="{desktop.id}" selected', pc_page)
+
+    def test_dual_mode_simulation_and_difference_detection(self):
+        pc_html = (
+            "<html><head><title>桌面版目录</title><link rel='canonical' href='https://example.org/adaptive'></head>"
+            "<body><h1>桌面主标题</h1><p>桌面端展示完整产品介绍与参数表格</p>"
+            "<a href='/a'>A</a><a href='/b'>B</a></body></html>"
+        )
+        mb_html = (
+            "<html><head><title>移动版目录</title><link rel='canonical' href='https://example.org/adaptive'></head>"
+            "<body><h1>移动主标题</h1><h1>补充标题</h1><p>移动端精简正文</p><a href='/a'>A</a></body></html>"
+        )
+
+        def adaptive_origin(url, headers, timeout, limit=network.BODY_LIMIT):
+            path = urlsplit(url).path
+            if path == "/robots.txt":
+                return network.Response(url, 200, "text/plain", b"User-agent: *\nAllow: /\n",
+                                        {"content-type": "text/plain"}, headers, False)
+            is_mobile_ua = "Mobile" in headers.get("User-Agent", "")
+            body = mb_html if is_mobile_ua else pc_html
+            return network.Response(url, 200, "text/html; charset=utf-8", body.encode(),
+                                    {"content-type": "text/html; charset=utf-8"}, headers, False)
+
+        for slug in ("google", "bing", "baidu"):
+            rendered_agents = []
+
+            def fake_capture(url, render_agent, policy, timeout):
+                rendered_agents.append((render_agent.device, render_agent.token, render_agent.mobile, render_agent.user_agent))
+                return {"status": "skipped", "reason": "测试跳过渲染"}
+
+            with patch.object(network, "get", side_effect=adaptive_origin), \
+                 patch("site_spider.simulation.renderer.capture", side_effect=fake_capture):
+                status, body = call_route("/api/crawler/test", {"url": "example.org/adaptive", "platform": slug, "agent": "both"})
+
+            self.assertEqual(status, 200)
+            result = json.loads(body)["result"]
+            self.assertEqual(result["mode"], "dual")
+            self.assertEqual([v["device"] for v in result["variants"]], ["desktop", "mobile"])
+            pc_variant, mb_variant = result["variants"]
+            self.assertEqual(pc_variant["spider"]["content"]["title"], "桌面版目录")
+            self.assertEqual(mb_variant["spider"]["content"]["title"], "移动版目录")
+            self.assertNotIn("Mobile", pc_variant["spider"]["request"]["headers"]["User-Agent"])
+            self.assertIn("Mobile", mb_variant["spider"]["request"]["headers"]["User-Agent"])
+
+            comp = result["comparison"]
+            self.assertTrue(comp["same_spider_status"])
+            self.assertTrue(comp["same_status_code"])
+            self.assertTrue(comp["same_canonical"])
+            self.assertFalse(comp["same_title"])
+            self.assertEqual(comp["h1_delta"], 1)
+            self.assertEqual(comp["internal_link_delta"], -1)
+            self.assertLess(comp["body_text_delta"], 0)
+            self.assertIn("页面标题不同", comp["differences"])
+            self.assertIn("H1 数量不同", comp["differences"])
+
+            by_device = {entry[0]: entry for entry in rendered_agents}
+            self.assertFalse(by_device["desktop"][2])
+            self.assertTrue(by_device["mobile"][2])
+            if slug == "baidu":
+                self.assertEqual(by_device["desktop"][1], "Baiduspider-render")
+                self.assertEqual(by_device["mobile"][1], "Baiduspider-render")
+                self.assertIn("iPhone", by_device["mobile"][3])
+
+    def test_dual_mode_chromium_renders_desktop_and_mobile_viewports(self):
+        def viewport_origin(url, headers, timeout, limit=network.BODY_LIMIT):
+            path = urlsplit(url).path
+            if path == "/robots.txt":
+                return network.Response(url, 200, "text/plain", b"User-agent: *\nAllow: /\n",
+                                        {"content-type": "text/plain"}, headers, False)
+            html = (
+                "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'>"
+                "<title>Initial</title></head><body><h1>Demo</h1>"
+                "<script>document.title = 'vw:' + window.innerWidth;</script></body></html>"
+            )
+            return network.Response(url, 200, "text/html; charset=utf-8", html.encode(),
+                                    {"content-type": "text/html; charset=utf-8"}, headers, False)
+
+        with patch.object(network, "get", side_effect=viewport_origin):
+            result = simulate("https://example.org/vw", "google", "both")
+        pc, mb = result["variants"]
+        if pc["render"]["status"] == "skipped":
+            self.skipTest(pc["render"]["reason"])
+        self.assertEqual(pc["render"]["status"], "passed")
+        self.assertEqual(mb["render"]["status"], "passed")
+        self.assertEqual(pc["render"]["rendered_content"]["title"], "vw:1280")
+        self.assertEqual(mb["render"]["rendered_content"]["title"], "vw:412")
+        self.assertFalse(result["comparison"]["same_title"])
+        self.assertEqual(result["comparison"]["content_basis"], "rendered")
+
+    def test_fake_ip_policy_and_ssrf_boundaries(self):
+        self.assertTrue(AppConfig(app_host="127.0.0.1").effective_simulation_allow_fake_ip)
+        self.assertTrue(AppConfig(app_host="localhost").effective_simulation_allow_fake_ip)
+        self.assertFalse(AppConfig(app_host="0.0.0.0").effective_simulation_allow_fake_ip)
+        self.assertFalse(AppConfig(app_host="127.0.0.1", simulation_allow_fake_ip=False).effective_simulation_allow_fake_ip)
+        self.assertTrue(AppConfig(app_host="0.0.0.0", simulation_allow_fake_ip=True).effective_simulation_allow_fake_ip)
+
+        # Literal Fake-IP URLs are always rejected even when allow_fake_ip=True.
+        with self.assertRaises(ValueError):
+            network.public_url("http://198.18.0.125/")
+
+        fake_records = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.18.0.125", 80))]
+        # Default strict mode blocks Fake-IP.
+        with patch.object(socket, "getaddrinfo", return_value=fake_records):
+            with self.assertRaises(network.FetchError):
+                network.get("http://example.org/doc", {"User-Agent": "Googlebot"}, 5)
+
+        # When allow_fake_ip=True, a public domain resolved to Fake-IP connects cleanly.
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        right.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+        with patch.object(socket, "getaddrinfo", return_value=fake_records), \
+             patch.object(socket, "create_connection", return_value=left) as connect, \
+             network.use_options(allow_fake_ip=True):
+            resp = network.get("http://example.org/doc", {"User-Agent": "Googlebot"}, 5)
+        connect.assert_called_once_with(("198.18.0.125", 80), 5)
+        self.assertEqual(resp.body, b"ok")
+
+        # True private/loopback/metadata IPs remain strictly blocked even with allow_fake_ip=True.
+        for blocked_ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "::1", "fe80::1"):
+            family = socket.AF_INET6 if ":" in blocked_ip else socket.AF_INET
+            endpoint = (blocked_ip, 80, 0, 0) if family == socket.AF_INET6 else (blocked_ip, 80)
+            records = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", endpoint)]
+            with patch.object(socket, "getaddrinfo", return_value=records), \
+                 network.use_options(allow_fake_ip=True):
+                with self.assertRaises(network.FetchError, msg=f"Should block {blocked_ip}"):
+                    network.get("http://example.org/doc", {"User-Agent": "Googlebot"}, 5)
+
+    def test_dual_mode_propagates_network_options_to_workers(self):
+        seen_flags = []
+
+        def fake_get(url, headers, timeout, limit=network.BODY_LIMIT):
+            seen_flags.append(network._OPTIONS.get().allow_fake_ip)
+            return origin(url, headers, timeout, limit)
+
+        with patch.object(network, "get", side_effect=fake_get), \
+             patch("site_spider.simulation.renderer.capture", return_value={"status": "skipped", "reason": "skip"}):
+            result = simulate("https://example.org/", "google", "both", allow_fake_ip=True)
+        self.assertEqual(result["mode"], "dual")
+        self.assertTrue(seen_flags and all(seen_flags))

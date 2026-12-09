@@ -1,0 +1,56 @@
+# ==============================================================================
+# Site Spider - Docker Compose 部署配置
+#
+# 推荐通过 ./desploy.sh docker <命令> 进行线上部署与更新：
+#   ./desploy.sh docker start       # 首次构建并启动
+#   ./desploy.sh docker restart     # 代码或 .env 更新后重建镜像并重启
+#   ./desploy.sh docker deploy      # Git 拉取最新代码 + 重建并重启
+#   ./desploy.sh docker status      # 查看容器运行状态与健康检查
+#   ./desploy.sh docker logs        # 实时查看容器日志
+#   ./desploy.sh docker stop        # 停止容器
+# ==============================================================================
+
+services:
+  site_spider:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+        INSTALL_PLAYWRIGHT: ${INSTALL_PLAYWRIGHT:-true}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
+    image: ${DOCKER_IMAGE:-site-spider:latest}
+    container_name: ${DOCKER_CONTAINER_NAME:-site-spider}
+    restart: unless-stopped
+    init: true
+    shm_size: ${DOCKER_SHM_SIZE:-512mb}
+    env_file:
+      - .env
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8765"
+      AUTO_OPEN_BROWSER: "false"
+      OUTPUT_DIR: "/app/output"
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${DOCKER_BIND_HOST:-0.0.0.0}:${APP_PORT:-8765}:8765"
+    volumes:
+      - "${OUTPUT_DIR:-./output}:/app/output"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/api/config', timeout=3); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

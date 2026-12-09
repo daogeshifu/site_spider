@@ -16,9 +16,10 @@
   </section>
   <aside class="identity-card">
     <div class="identity-head"><h2>抓取标识</h2><span>$identity</span></div>
-    <strong id="agent-token">$first_token</strong><p>$capability</p>
+    <strong id="agent-token">$first_token</strong><p id="agent-capability">$capability</p>
+    <div id="device-badges" class="device-badges" $device_badges_hidden>$device_badges</div>
     <details><summary>User-Agent 与资料来源<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg></summary>
-      <code id="profile-ua">$first_ua</code><div class="source-links">$sources</div><small>资料核对日期　$reviewed</small>
+      <div id="profile-ua-list" class="ua-list">$ua_items</div><div class="source-links">$sources</div><small>资料核对日期　$reviewed</small>
     </details>
   </aside>
 </div>
@@ -30,15 +31,33 @@
     <div><strong id="empty-title">等待网页地址</strong><p id="empty-hint">开始模拟后，可查看访问规则、HTTP 状态和网页内容。</p></div>
   </div>
   <div id="result-body" hidden>
-    <p class="outcome-message" id="outcome-message" hidden></p>
-    <dl class="result-metrics" id="result-metrics"></dl>
-    <section id="comparison" class="comparison" hidden>
-      <h3>渲染前后对比</h3>
-      <table><thead><tr><th scope="col">页面指标</th><th scope="col">原始 HTML</th><th scope="col">渲染后 DOM</th><th scope="col">变化</th></tr></thead><tbody id="comparison-body"></tbody></table>
-      <p id="comparison-note" class="field-caption" hidden></p>
+    <div class="outcome-message" id="outcome-message" hidden></div>
+    <section id="dual-comparison" class="dual-comparison" hidden>
+      <div class="dual-head">
+        <div><h3>PC 与移动端对比总览</h3><p id="dual-basis" class="field-caption" hidden></p></div>
+        <span id="dual-parity" class="parity-pill"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">对比项</th><th scope="col">PC 桌面端 <small>1280×800</small></th><th scope="col">MB 移动端 <small>412×915</small></th><th scope="col">双端比对</th></tr>
+          </thead>
+          <tbody id="dual-comparison-body"></tbody>
+        </table>
+      </div>
     </section>
-    <div class="evidence-tabs" role="tablist" aria-label="响应证据"><button id="tab-spider" type="button" role="tab" aria-selected="true" aria-controls="panel-spider">原始抓取</button>
-      <button id="tab-render" type="button" role="tab" aria-selected="false" aria-controls="panel-render" tabindex="-1" $render_hidden>JavaScript 渲染</button></div>
-    $stages
+    <div id="device-switcher" class="device-switcher" role="tablist" aria-label="切换查看桌面端或移动端详情" hidden></div>
+    <div id="variant-detail">
+      <div class="variant-note" id="variant-message" hidden></div>
+      <dl class="result-metrics" id="result-metrics"></dl>
+      <section id="comparison" class="comparison" hidden>
+        <h3>渲染前后对比</h3>
+        <table><thead><tr><th scope="col">页面指标</th><th scope="col">原始 HTML</th><th scope="col">渲染后 DOM</th><th scope="col">变化</th></tr></thead><tbody id="comparison-body"></tbody></table>
+        <p id="comparison-note" class="field-caption" hidden></p>
+      </section>
+      <div class="evidence-tabs" role="tablist" aria-label="响应证据"><button id="tab-spider" type="button" role="tab" aria-selected="true" aria-controls="panel-spider">原始抓取</button>
+        <button id="tab-render" type="button" role="tab" aria-selected="false" aria-controls="panel-render" tabindex="-1" $render_hidden>JavaScript 渲染</button></div>
+      $stages
+    </div>
   </div>
 </section>

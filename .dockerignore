@@ -1,0 +1,31 @@
+# 版本控制与系统文件
+.git
+.gitignore
+.DS_Store
+
+# 本地环境与密钥配置（运行时通过 docker-compose env_file 注入，不打入镜像）
+.env
+.env.*
+!.env.example
+
+# Python 虚拟环境与缓存
+.venv
+venv
+__pycache__
+*.py[cod]
+*$py.class
+
+# 运行产物、数据库与日志（通过卷挂载持久化）
+output/
+logs/
+*.db
+*.db-shm
+*.db-wal
+
+# 非运行时文件
+tests/
+README.md
+desploy.sh
+Dockerfile
+docker-compose.yml
+.dockerignore

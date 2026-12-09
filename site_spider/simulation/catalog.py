@@ -19,6 +19,40 @@ class Agent:
     page_headers: tuple[tuple[str, str], ...] = ()
     usage_token: str = ""  # Content-use permission, independent of HTTP crawl permission.
     mobile: bool = False
+    key: str = ""  # Disambiguates profiles that share a robots token (e.g. desktop vs mobile).
+    device: str = ""  # "desktop" (PC) or "mobile" (MB) for dual-device search crawlers.
+    render_agent: Agent | None = None  # Distinct render UA when different from crawl UA.
+    render_capable: bool = False  # True when this profile executes JS with its own UA.
+
+    @property
+    def id(self) -> str:
+        return self.key or self.token
+
+    @property
+    def device_short(self) -> str:
+        if self.device == "desktop":
+            return "PC"
+        if self.device == "mobile":
+            return "MB"
+        return ""
+
+    @property
+    def device_label(self) -> str:
+        if self.device == "desktop":
+            return "PC 桌面端"
+        if self.device == "mobile":
+            return "MB 移动端"
+        return ""
+
+    @property
+    def viewport(self) -> dict[str, int]:
+        return {"width": 412, "height": 915} if self.mobile else {"width": 1280, "height": 800}
+
+    @property
+    def effective_render(self) -> Agent | None:
+        if self.render_agent is not None:
+            return self.render_agent
+        return self if self.render_capable else None
 
     def headers(self, *, robots: bool = False) -> dict[str, str]:
         headers = {
@@ -42,9 +76,35 @@ class Platform:
     render: Agent | None = None
     identity: str = "公开标识"
 
+    @property
+    def has_dual_device(self) -> bool:
+        devices = {agent.device for agent in self.agents if agent.device}
+        return {"desktop", "mobile"}.issubset(devices)
+
+    def device_agent(self, device: str) -> Agent | None:
+        return next((agent for agent in self.agents if agent.device == device), None)
+
+    def dual_agents(self) -> tuple[Agent, Agent] | None:
+        desktop = self.device_agent("desktop")
+        mobile = self.device_agent("mobile")
+        if desktop and mobile:
+            return (desktop, mobile)
+        return None
+
+    def render_for(self, agent: Agent) -> Agent | None:
+        return agent.effective_render if agent.effective_render is not None else self.render
+
     def agent(self, token: str | None) -> Agent | None:
-        if token is None:
+        if token is None or token == "":
             return self.agents[0]
+        by_id = next((agent for agent in self.agents if agent.id == token), None)
+        if by_id is not None:
+            return by_id
+        alias = token.strip().lower()
+        if alias in ("pc", "desktop"):
+            return self.device_agent("desktop")
+        if alias in ("mb", "mobile"):
+            return self.device_agent("mobile")
         return next((agent for agent in self.agents if agent.token == token), None)
 
 
@@ -73,20 +133,99 @@ GOOGLEBOT_SMARTPHONE_UA = (
     f"AppleWebKit/537.36 (KHTML, like Gecko) {CHROMIUM} Mobile "
     "Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 )
-GOOGLE = Agent("Googlebot", "移动网页搜索", GOOGLEBOT_SMARTPHONE_UA, mobile=True)
-BAIDU_URL = "+http://www.baidu.com/search/spider.html)"
-BAIDU = Agent("Baiduspider", "桌面网页搜索", "Mozilla/5.0 (compatible; Baiduspider/2.0; " + BAIDU_URL)
-BAIDU_RENDER = Agent(
-    "Baiduspider-render", "桌面渲染抓取", "Mozilla/5.0 (compatible; Baiduspider-render/2.0; " + BAIDU_URL
+GOOGLEBOT_DESKTOP_UA = (
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+    f"Googlebot/2.1; +http://www.google.com/bot.html) {CHROMIUM} Safari/537.36"
 )
-BING = Agent(
-    "bingbot",
+GOOGLE_MOBILE = Agent(
+    "Googlebot",
     "移动网页搜索",
+    GOOGLEBOT_SMARTPHONE_UA,
+    mobile=True,
+    key="Googlebot-mobile",
+    device="mobile",
+    render_capable=True,
+)
+GOOGLE_DESKTOP = Agent(
+    "Googlebot",
+    "桌面网页搜索",
+    GOOGLEBOT_DESKTOP_UA,
+    mobile=False,
+    key="Googlebot-desktop",
+    device="desktop",
+    render_capable=True,
+)
+GOOGLE = GOOGLE_MOBILE
+
+BAIDU_URL = "+http://www.baidu.com/search/spider.html)"
+BAIDU_RENDER_DESKTOP = Agent(
+    "Baiduspider-render",
+    "桌面渲染抓取",
+    "Mozilla/5.0 (compatible; Baiduspider-render/2.0; " + BAIDU_URL,
+    mobile=False,
+    key="Baiduspider-render-desktop",
+    device="desktop",
+)
+BAIDU_RENDER_MOBILE = Agent(
+    "Baiduspider-render",
+    "移动渲染抓取",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 9_1 like Mac OS X) AppleWebKit/601.1.46 "
+    "(KHTML, like Gecko) Version/9.0 Mobile/13B143 Safari/601.1 "
+    "(compatible; Baiduspider-render/2.0; " + BAIDU_URL,
+    mobile=True,
+    key="Baiduspider-render-mobile",
+    device="mobile",
+)
+BAIDU_RENDER = BAIDU_RENDER_DESKTOP
+BAIDU_DESKTOP = Agent(
+    "Baiduspider",
+    "桌面网页搜索",
+    "Mozilla/5.0 (compatible; Baiduspider/2.0; " + BAIDU_URL,
+    mobile=False,
+    key="Baiduspider-desktop",
+    device="desktop",
+    render_agent=BAIDU_RENDER_DESKTOP,
+)
+BAIDU_MOBILE = Agent(
+    "Baiduspider",
+    "移动网页搜索",
+    "Mozilla/5.0 (Linux;u;Android 4.2.2;zh-cn;) AppleWebKit/534.46 (KHTML,like Gecko) "
+    "Version/5.1 Mobile Safari/10600.6.3 (compatible; Baiduspider/2.0; " + BAIDU_URL,
+    mobile=True,
+    key="Baiduspider-mobile",
+    device="mobile",
+    render_agent=BAIDU_RENDER_MOBILE,
+)
+BAIDU = BAIDU_DESKTOP
+
+BINGBOT_MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 "
     f"(KHTML, like Gecko) {CHROMIUM} Mobile Safari/537.36 "
-    "(compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
-    mobile=True,
+    "(compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"
 )
+BINGBOT_DESKTOP_UA = (
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+    f"bingbot/2.0; +http://www.bing.com/bingbot.htm) {CHROMIUM} Safari/537.36"
+)
+BING_MOBILE = Agent(
+    "bingbot",
+    "移动网页搜索",
+    BINGBOT_MOBILE_UA,
+    mobile=True,
+    key="bingbot-mobile",
+    device="mobile",
+    render_capable=True,
+)
+BING_DESKTOP = Agent(
+    "bingbot",
+    "桌面网页搜索",
+    BINGBOT_DESKTOP_UA,
+    mobile=False,
+    key="bingbot-desktop",
+    device="desktop",
+    render_capable=True,
+)
+BING = BING_MOBILE
 BYTESPIDER = Agent(
     "Bytespider",
     "头条网页搜索",
@@ -107,8 +246,8 @@ PLATFORMS = (
         "google",
         "谷歌",
         SEARCH,
-        (GOOGLE,),
-        "使用 Googlebot Smartphone 抓取网页，再以相同标识在 Chromium 中执行 JavaScript，供对照原始 HTML 与渲染后的 DOM。",
+        (GOOGLE_MOBILE, GOOGLE_DESKTOP),
+        "同时支持桌面端（PC）与移动端（MB）Googlebot 抓取网页，并按对应设备标识与视口在 Chromium 中执行 JavaScript，可单端查看或双端对比。",
         (
             ("Googlebot 请求标识", GOOGLE_DOC + "#googlebot"),
             (
@@ -120,33 +259,33 @@ PLATFORMS = (
                 "https://developers.google.com/search/docs/crawling-indexing/javascript/javascript-seo-basics",
             ),
         ),
-        GOOGLE,
+        GOOGLE_MOBILE,
     ),
     Platform(
         "baidu",
         "百度",
         SEARCH,
-        (BAIDU,),
-        "使用百度桌面搜索标识抓取原始响应，再用百度公布的渲染抓取标识在本地 Chromium 中加载页面。",
+        (BAIDU_DESKTOP, BAIDU_MOBILE),
+        "同时支持桌面端（PC）与移动端（MB）百度搜索抓取标识，并分别以对应端 Baiduspider-render 标识在本地 Chromium 中渲染页面，支持 PC / 移动双端对比。",
         (
             ("百度蜘蛛常见问题", "https://help.baidu.com/question?prod_id=99&class=476&id=2996"),
             ("百度渲染抓取 UA 公告", "https://ziyuan.baidu.com/wiki/990"),
         ),
-        BAIDU_RENDER,
+        BAIDU_RENDER_DESKTOP,
     ),
     Platform(
         "bing",
         "必应",
         SEARCH,
-        (BING,),
-        "Bing 使用 Microsoft Edge 渲染网页。此处用 bingbot 移动标识抓取，并用本地 Chromium 近似展示渲染结果。",
+        (BING_MOBILE, BING_DESKTOP),
+        "Bing 使用 Microsoft Edge 渲染网页。此处同时支持桌面端（PC）与移动端（MB）bingbot 抓取，并用本地 Chromium 对应视口近似展示渲染结果与双端差异。",
         (
             (
                 "Bing 爬虫与渲染引擎",
                 "https://www.bing.com/webmasters/help/which-crawlers-does-bing-use-8c184ec0",
             ),
         ),
-        BING,
+        BING_MOBILE,
     ),
     Platform(
         "sogou",

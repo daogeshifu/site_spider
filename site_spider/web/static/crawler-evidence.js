@@ -99,7 +99,21 @@ function stageState(panel, state, label) {
   panel.querySelector('.stage-status').textContent = label;
 }
 
-function requestEvidence(panel, result, observed) {
+export function friendlyHint(reason, robots) {
+  const text = reason || '';
+  if (text.includes('目标主机未解析到公开网络地址')) {
+    return '排查提示：本机若开启了代理的 TUN / Fake-IP 模式（如解析为 198.18.x.x），或域名指向内网地址，会被公网地址安全校验拦截；可切换为常规代理模式或在 Fake-IP 规则中放行该域名后重试。';
+  }
+  if (robots && robots.allowed === false) {
+    return '说明：目标站点 robots.txt 禁止当前爬虫标识访问该路径，已按协议跳过正文抓取与渲染。';
+  }
+  if (robots && robots.allowed == null && text.includes('robots.txt')) {
+    return '说明：为遵守 robots.txt 协议，在无法确认访问规则前已自动跳过正文抓取与 JavaScript 渲染。';
+  }
+  return '';
+}
+
+function requestEvidence(panel, result, observed, presetOverride) {
   const request = result.request || observed.at(-1);
   const rules = result.robots;
   const attempt = result.attempted_request;
@@ -118,7 +132,7 @@ function requestEvidence(panel, result, observed) {
       origin = 'robots.txt 请求 · 实测';
       caption = rules.url;
     } else {
-      headers = JSON.parse(panel.dataset.preset);
+      headers = presetOverride && Object.keys(presetOverride).length ? presetOverride : JSON.parse(panel.dataset.preset || '{}');
       origin = '预设字段';
       caption = '本次未记录到网页请求头。';
     }
@@ -153,7 +167,7 @@ function sizeLabel(bytes) {
   return numbers.format(bytes / (1024 * 1024)) + ' MiB';
 }
 
-function summaryEvidence(panel, result, render, lastObserved) {
+function summaryEvidence(panel, result, render, lastObserved, viewport) {
   const summary = panel.querySelector('.stage-summary');
   const request = result.request || lastObserved;
   summary.hidden = !request;
@@ -161,12 +175,16 @@ function summaryEvidence(panel, result, render, lastObserved) {
   const bytes = render ? (request.status_code != null ? result.rendered_html?.html_bytes : null) : request.size_bytes;
   const time = render ? request.render_time_ms : request.response_time_ms;
   const mime = request.content_type || request.response_headers?.['content-type'] || '';
-  const metrics = pairs('metrics', [
+  const rows = [
     [result.request ? 'HTTP 状态' : '最近响应', request.status_code ?? '无响应'],
     [render ? '渲染耗时' : '抓取耗时', time == null ? null : numbers.format(time) + ' ms'],
     [render ? 'DOM 大小' : '已读大小', sizeLabel(bytes)],
     ['内容类型', mime.split(';')[0] || null],
-  ]);
+  ];
+  if (render && viewport?.width && viewport?.height) {
+    rows.push(['渲染视口', `${viewport.width}×${viewport.height}`]);
+  }
+  const metrics = pairs('metrics', rows);
   if (bytes != null) metrics.children[2].title = numbers.format(bytes) + ' 字节';
   summary.replaceChildren(metrics);
 }
@@ -207,6 +225,10 @@ function contentEvidence(panel, result, render) {
   if (content) {
     body.append(node('p', errorResponse ? '响应标题' : '页面标题', 'field-label'));
     body.append(node('p', content.title || '未提取到标题', 'page-title'));
+    const extraMeta = [];
+    if (content.h1) extraMeta.push(['首个 H1', content.h1]);
+    if (content.canonical) extraMeta.push(['Canonical', content.canonical]);
+    if (extraMeta.length) body.append(pairs('content-meta', extraMeta));
     const length = content.body_text_length;
     const fields = [
       ['正文字符', length], ['H1 数量', content.h1_count], ['站内链接', content.internal_link_count],
@@ -277,12 +299,12 @@ function relatedEvidence(panel, result, observed) {
   box.hidden = false;
 }
 
-export function drawStage(panel, result) {
+export function drawStage(panel, result, options = {}) {
   const render = panel.classList.contains('render');
   const observed = result.observed_responses || [];
   stageState(panel, ...outcome(result, render));
-  summaryEvidence(panel, result, render, observed.at(-1));
-  requestEvidence(panel, result, observed);
+  summaryEvidence(panel, result, render, observed.at(-1), options.viewport);
+  requestEvidence(panel, result, observed, options.preset);
   contentEvidence(panel, result, render);
   relatedEvidence(panel, result, observed);
 }

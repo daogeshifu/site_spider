@@ -82,7 +82,7 @@ python3 run.py --open
 
 顶部导航的 **爬虫模拟** 打开 `/crawler-test`。可按平台名、爬虫标识或用途筛选 18 个平台，也可从「抓取结果 → URL 明细」直接带入网页地址。选择抓取用途后，服务先检查目标路径的 robots.txt，再展示 HTTP 状态、正文、请求头、重定向和原始响应。请求使用当前服务的网络出口。
 
-谷歌、百度和必应还可对比执行 JavaScript 前后的正文字符、H1 数量和站内链接。安装上述依赖后，使用启动服务的同一 Python 环境安装 Chromium。
+谷歌、百度和必应同时支持 **PC 桌面端**与 **MB 移动端**（可单端模拟或双端并行对比差异），并可对比执行 JavaScript 前后的正文字符、H1 数量和站内链接。安装上述依赖后，使用启动服务的同一 Python 环境安装 Chromium。
 
 ```bash
 python3 -m playwright install chromium
@@ -91,6 +91,25 @@ python3 -m playwright install chromium
 原始 HTTP 抓取仅需 Python 标准库。渲染运行时不可用时，结果页会显示原因并保留原始抓取证据。
 
 ### 服务部署管理 (`desploy.sh`)
+
+#### Docker 线上部署（推荐）
+
+内置 [`Dockerfile`](Dockerfile) 与 [`docker-compose.yml`](docker-compose.yml)，默认打包 `openpyxl` 与 Playwright Chromium Headless Shell，自动挂载 `output/` 持久化抓取数据与 SQLite 缓存：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `./desploy.sh docker start` | 构建镜像并后台启动容器（自动初始化 `.env` 与 `output/` 并执行健康检查） |
+| `./desploy.sh docker restart` | 代码或 `.env` 更新后重建镜像并强制重启容器（利用层缓存，仅改业务代码秒级更新；加 `--no-build` 可跳过构建） |
+| `./desploy.sh docker deploy [branch]` | 一键线上发布：拉取最新 Git 代码 → 重建镜像 → 重启容器（别名 `update`） |
+| `./desploy.sh docker status` | 查看容器运行状态、端口映射、镜像信息与 HTTP 健康检查 |
+| `./desploy.sh docker logs [n]` | 查看最近 `n` 行或实时跟踪容器日志 |
+| `./desploy.sh docker stop` / `down` | 停止容器，或停止并移除容器与网络（保留宿主机 `output/` 数据） |
+| `./desploy.sh docker build [--no-cache]` | 单独构建或无缓存重建镜像 |
+
+> [!TIP]
+> 如服务器内存较小或不需要 JS 渲染对比，可通过 `INSTALL_PLAYWRIGHT=false ./desploy.sh docker start` 构建轻量镜像；国内服务器可在 `.env` 中配置 `PIP_INDEX_URL` 与 `PLAYWRIGHT_DOWNLOAD_HOST` 加速构建。
+
+#### 宿主机直接进程部署
 
 | 命令 | 说明 |
 | :--- | :--- |
@@ -171,7 +190,10 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 ```text
 site_spider/
 ├── run.py                      # 统一启动入口（Web 工作台 & CLI）
-├── desploy.sh                  # 后台启停、状态巡检与一键部署脚本
+├── desploy.sh                  # 宿主机与 Docker 双模式部署、启停与巡检脚本
+├── Dockerfile                  # 生产镜像构建文件（支持可选 Playwright Chromium）
+├── docker-compose.yml          # Docker Compose 服务编排、卷挂载与健康检查
+├── .dockerignore               # Docker 构建上下文忽略规则
 ├── .env.example                # 环境配置模板
 ├── requirements.txt            # 可选增强依赖（openpyxl、Playwright）
 ├── tests/

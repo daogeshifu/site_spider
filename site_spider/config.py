@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,25 @@ def _as_bool(raw: str | None, default: bool) -> bool:
     if raw is None or raw == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+def _as_optional_bool(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in ("", "auto"):
+        return None
+    return cleaned in ("1", "true", "yes", "on", "y")
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower().strip("[]")
+    if cleaned in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 def _as_int(raw: str | None, default: int, min_val: int | None = None) -> int:
@@ -133,6 +153,15 @@ class AppConfig:
     http_proxy: str = ""
     https_proxy: str = ""
     verify_ssl: bool = True
+    # Allow DNS-resolved Fake-IP pools (198.18.0.0/15, etc.) for crawler simulation.
+    # None ("auto") enables it only when the server binds to loopback (127.0.0.1/localhost/::1).
+    simulation_allow_fake_ip: bool | None = None
+
+    @property
+    def effective_simulation_allow_fake_ip(self) -> bool:
+        if self.simulation_allow_fake_ip is not None:
+            return self.simulation_allow_fake_ip
+        return _is_loopback_host(self.app_host)
 
     # Rules
     use_sitemap: bool = True
@@ -216,6 +245,7 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         http_proxy=(get("HTTP_PROXY", "") or "").strip(),
         https_proxy=(get("HTTPS_PROXY", "") or "").strip(),
         verify_ssl=_as_bool(get("VERIFY_SSL"), True),
+        simulation_allow_fake_ip=_as_optional_bool(get("SIMULATION_ALLOW_FAKE_IP")),
         use_sitemap=_as_bool(get("USE_SITEMAP"), True),
         respect_robots=_as_bool(get("RESPECT_ROBOTS"), False),
         ignore_query_params=_as_bool(get("IGNORE_QUERY_PARAMS"), False),
