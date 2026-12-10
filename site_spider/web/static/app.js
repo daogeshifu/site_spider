@@ -17,6 +17,7 @@
     logCount: 0,
     expandedL1: new Set(),
     previewTimer: null,
+    manualSubpath: false,
   };
 
   // DOM helpers
@@ -40,9 +41,6 @@
     enableAdapters: $("enableAdapters"),
     splitSubdomains: $("splitSubdomains"),
 
-    cacheStrategySection: $("cacheStrategySection"),
-    cacheDetectBadge: $("cacheDetectBadge"),
-    btnCacheQuickDownload: $("btnCacheQuickDownload"),
     historyActionBar: $("historyActionBar"),
     historyActionTitle: $("historyActionTitle"),
     historyActionDesc: $("historyActionDesc"),
@@ -195,19 +193,8 @@
     scheduleScopePreview();
   }
 
-  function getSelectedCacheMode() {
-    const checked = document.querySelector('input[name="cacheMode"]:checked');
-    return checked ? checked.value : "supplement";
-  }
-
-  function setSelectedCacheMode(modeVal) {
-    document.querySelectorAll(".cache-card").forEach((card) => {
-      const val = card.dataset.cacheMode;
-      const radio = card.querySelector('input[type="radio"]');
-      const active = val === modeVal;
-      card.classList.toggle("selected", active);
-      if (radio) radio.checked = active;
-    });
+  function customSubpathOverride() {
+    return getSelectedScope() === "subpath" && state.manualSubpath ? els.customSubpath.value.trim() : "";
   }
 
   function renderResultDownloadBanner(domainName, files, opts = {}) {
@@ -261,35 +248,6 @@
     els.resultDownloadBanner.classList.remove("hidden");
   }
 
-  function renderCacheDetection(cacheInfo, preferredXlsx = "") {
-    if (!cacheInfo || !cacheInfo.exists) {
-      els.cacheStrategySection.classList.remove("has-cache");
-      els.cacheDetectBadge.className = "cache-badge cache-badge-none";
-      els.cacheDetectBadge.textContent = cacheInfo ? "未发现域名缓存" : "";
-      els.btnCacheQuickDownload.classList.add("hidden");
-      return;
-    }
-    els.cacheStrategySection.classList.add("has-cache");
-    els.cacheDetectBadge.className = "cache-badge cache-badge-hit";
-    const pending = (cacheInfo.pending_structure || 0) + (cacheInfo.pending_detail || 0);
-    const pendingTxt = pending > 0 ? ` · 待抓队列 ${formatNumber(pending)}` : "";
-    els.cacheDetectBadge.textContent =
-      `已缓存 ${formatNumber(cacheInfo.discovered_urls)} 条 · 已抓 ${formatNumber(cacheInfo.crawled_pages)} 页${pendingTxt}`;
-
-    const xlsxList = cacheInfo.xlsx_files || [];
-    const matchedXlsx = (preferredXlsx && xlsxList.includes(preferredXlsx)) ? preferredXlsx : xlsxList[0];
-    if (matchedXlsx) {
-      const dlUrl = `/api/domains/${encodeURIComponent(cacheInfo.domain)}/download/${encodeURIComponent(matchedXlsx)}`;
-      els.btnCacheQuickDownload.href = dlUrl;
-      els.btnCacheQuickDownload.setAttribute("download", matchedXlsx);
-      els.btnCacheQuickDownload.textContent = "下载已有 Excel";
-      els.btnCacheQuickDownload.title = matchedXlsx;
-      els.btnCacheQuickDownload.classList.remove("hidden");
-    } else {
-      els.btnCacheQuickDownload.classList.add("hidden");
-    }
-  }
-
   function scheduleScopePreview() {
     clearTimeout(state.previewTimer);
     state.previewTimer = setTimeout(updateScopePreview, 180);
@@ -299,30 +257,29 @@
     const rawUrl = els.targetUrl.value.trim();
     if (!rawUrl) {
       els.urlMetaStrip.classList.add("hidden");
-      els.outputFolderPath.textContent = "output/<domain>/<domain>_summary.xlsx";
-      renderCacheDetection(null);
+      els.outputFolderPath.textContent = "output/<独立任务目录>/";
       return;
     }
     try {
       const scope = getSelectedScope();
-      const custom_subpath = els.customSubpath.value.trim();
+      const custom_subpath = customSubpathOverride();
       const res = await apiFetch("/api/preview-scope", {
         method: "POST",
         body: JSON.stringify({ url: rawUrl, scope, custom_subpath }),
       });
       if (rawUrl !== els.targetUrl.value.trim() || scope !== getSelectedScope() ||
-          custom_subpath !== els.customSubpath.value.trim()) return;
+          custom_subpath !== customSubpathOverride()) return;
       const p = res.preview;
+      if (scope === "subpath" && !state.manualSubpath) els.customSubpath.value = p.subpath_prefix;
       els.urlMetaStrip.classList.remove("hidden");
       els.metaHost.textContent = p.entry_host;
       els.metaRegDomain.textContent = p.registrable_domain;
       els.metaSubpath.textContent = p.subpath_prefix;
       els.outputFolderPath.textContent = `output/${p.domain_dir_name}/${p.xlsx_filename || "summary.xlsx"}`;
 
-      els.rulePreviewRoot.textContent = `${p.scopes.root.rule} → output/${p.scopes.root.output_folder}/`;
-      els.rulePreviewSubdomain.textContent = `${p.scopes.subdomain.rule} → output/${p.scopes.subdomain.output_folder}/`;
-      els.rulePreviewSubpath.textContent = `${p.scopes.subpath.rule} → output/${p.scopes.subpath.output_folder}/`;
-      renderCacheDetection(p.cache_info, p.xlsx_filename || "");
+      els.rulePreviewRoot.textContent = p.scopes.root.rule;
+      els.rulePreviewSubdomain.textContent = p.scopes.subdomain.rule;
+      els.rulePreviewSubpath.textContent = p.scopes.subpath.rule;
     } catch (_) {
       // Ignore incomplete URL typing
     }
@@ -348,8 +305,10 @@
 
     const isActive = ["running", "pausing", "paused"].includes(state.taskStatus);
     els.btnStart.disabled = isActive;
-    els.btnHistorySupplement.disabled = isActive;
-    els.btnHistoryClearRecrawl.disabled = isActive;
+    const hasCache = state.viewingDomainOverview?.files.some((file) => file.name === "site_urls.db");
+    els.btnHistorySupplement.disabled = isActive || !hasCache;
+    els.btnHistoryClearRecrawl.disabled = isActive || !hasCache;
+    els.btnHistoryRegenExcel.disabled = !hasCache;
     els.btnPauseResume.classList.toggle("hidden", !isActive || inHistory);
     els.btnStop.classList.toggle("hidden", !isActive || inHistory);
     els.btnExportNow.classList.toggle("hidden", !state.taskId || inHistory);
@@ -424,7 +383,6 @@
 
     els.viewingDomainTag.classList.remove("hidden");
     els.viewingDomainTag.textContent = `output/${snap.domain_dir_name}/`;
-    els.outputFolderPath.textContent = `output/${snap.domain_dir_name}/${snap.xlsx_filename || "summary.xlsx"}`;
 
     if (snap.adapter_name) {
       els.adapterBadge.classList.remove("hidden");
@@ -434,7 +392,7 @@
     }
 
     const pausedHint = snap.status === "paused" ? "（已暂停，可随时继续）" : "";
-    const cacheHint = snap.cache_mode === "clear" ? "清除缓存重抓" : "基于缓存补充";
+    const cacheHint = snap.cache_mode === "new" ? "独立任务" : snap.cache_mode === "clear" ? "清除缓存重抓" : "基于缓存补充";
     els.phaseLabelText.textContent = `${snap.phase_label}${pausedHint}`;
     els.phaseContextText.textContent = [cacheHint, snap.scope_description].filter(Boolean).join(" · ");
     updateProgress(snap.progress_pct);
@@ -502,7 +460,7 @@
     const container = els.structureTreeContainer;
     if (!tree || !tree.nodes || tree.nodes.length === 0) {
       renderStructureTree._lastTree = tree;
-      container.innerHTML = '<div class="empty-state">开始抓取或选择历史站点后，可查看栏目结构。</div>';
+      container.innerHTML = '<div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div>';
       return;
     }
 
@@ -746,11 +704,11 @@
       const res = await apiFetch("/api/domains");
       const currentVal = els.domainHistorySelect.value;
       els.domainHistorySelect.innerHTML =
-        `<option value="">选择历史站点（${res.domains.length}）</option>` +
+        `<option value="">选择历史任务（${res.domains.length}）</option>` +
         res.domains
           .map(
             (d) =>
-              `<option value="${escapeHtml(d.domain)}">${escapeHtml(d.domain)} (${formatNumber(d.total_unique_urls)} URLs)</option>`
+              `<option value="${escapeHtml(d.domain)}">${escapeHtml(d.entry_url || d.domain)} · ${escapeHtml(d.exported_at || d.domain)} · ${formatNumber(d.total_unique_urls)} URLs</option>`
           )
           .join("");
       if (currentVal) els.domainHistorySelect.value = currentVal;
@@ -845,7 +803,7 @@
 
   // ---------------- Task Actions ----------------
 
-  async function handleStart() {
+  async function handleStart(cacheMode = "new", cacheDir = "") {
     if (els.btnStart.disabled) return;
     const url = els.targetUrl.value.trim();
     if (!url) {
@@ -854,11 +812,11 @@
       return;
     }
 
-    const cacheMode = getSelectedCacheMode();
     const payload = {
       url,
       scope: getSelectedScope(),
-      custom_subpath: els.customSubpath.value.trim(),
+      custom_subpath: getSelectedScope() === "subpath" ? els.customSubpath.value.trim() : "",
+      cache_dir: cacheDir,
       crawl_mode: els.crawlMode.value,
       structure_max_depth: Number(els.structureMaxDepth.value || 2),
       max_depth: Number(els.maxDepth.value || 5),
@@ -889,7 +847,7 @@
       connectTaskStream(res.task.task_id);
       refreshTree();
       refreshUrlsTable();
-      const modeZh = cacheMode === "clear" ? "清除缓存重抓" : "基于缓存补充抓取";
+      const modeZh = cacheMode === "new" ? "独立任务" : cacheMode === "clear" ? "清除缓存重抓" : "基于缓存补充抓取";
       showToast(`任务已启动（${modeZh}）！报告：output/${res.task.domain_dir_name}/${res.task.xlsx_filename || ""}`, "success");
     } catch (err) {
       els.btnStart.disabled = false;
@@ -1028,9 +986,10 @@
 
     els.targetUrl.value = entryUrl;
     setSelectedScope(savedScope);
-    setSelectedCacheMode(cacheMode);
-    await updateScopePreview();
-    await handleStart();
+    const savedPrefix = meta.request?.custom_subpath || "";
+    state.manualSubpath = Boolean(savedPrefix);
+    els.customSubpath.value = savedPrefix || sum.subpath_prefix || "";
+    await handleStart(cacheMode, ov.domain);
   }
 
   async function handleHistoryRegenExcel() {
@@ -1072,10 +1031,6 @@
       radio.addEventListener("change", () => setSelectedScope(radio.value));
     });
 
-    // Cache strategy cards
-    document.querySelectorAll('input[name="cacheMode"]').forEach((radio) => {
-      radio.addEventListener("change", () => setSelectedCacheMode(radio.value));
-    });
     els.workers.addEventListener("input", updateSettingsSummary);
     els.maxPages.addEventListener("input", updateSettingsSummary);
 
@@ -1085,13 +1040,22 @@
     els.btnHistoryRegenExcel.addEventListener("click", handleHistoryRegenExcel);
     els.btnJumpToFiles.addEventListener("click", () => switchTab("files"));
 
-    els.targetUrl.addEventListener("input", scheduleScopePreview);
+    els.targetUrl.addEventListener("input", () => {
+      state.manualSubpath = false;
+      els.customSubpath.value = "";
+      els.urlMetaStrip.classList.add("hidden");
+      els.outputFolderPath.textContent = "output/<独立任务目录>/";
+      scheduleScopePreview();
+    });
     els.targetUrl.addEventListener("keydown", (e) => {
       if (e.key === "Enter") handleStart();
     });
-    els.customSubpath.addEventListener("input", scheduleScopePreview);
+    els.customSubpath.addEventListener("input", () => {
+      state.manualSubpath = Boolean(els.customSubpath.value.trim());
+      scheduleScopePreview();
+    });
 
-    els.btnStart.addEventListener("click", handleStart);
+    els.btnStart.addEventListener("click", () => handleStart());
     els.btnPauseResume.addEventListener("click", handlePauseOrResume);
     els.btnStop.addEventListener("click", handleStop);
     els.btnExportNow.addEventListener("click", handleExportNow);
@@ -1215,6 +1179,8 @@
       // Re-attach to active task if page was refreshed mid-crawl
       if (data.active_task) {
         els.targetUrl.value = data.active_task.url || "";
+        els.customSubpath.value = data.active_task.scope === "subpath" ? data.active_task.subpath_prefix || "" : "";
+        state.manualSubpath = Boolean(els.customSubpath.value);
         setSelectedScope(data.active_task.scope || cfg.default_scope);
         renderSnapshot(data.active_task);
         connectTaskStream(data.active_task.task_id);

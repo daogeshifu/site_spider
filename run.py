@@ -38,7 +38,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("=" * 60)
     print(f"  访问地址  : {url}")
     print(f"  配置文件  : {cfg.env_file}")
-    print(f"  输出目录  : {cfg.output_dir}/<单域名>/")
+    print(f"  输出目录  : {cfg.output_dir}/<任务目录>/")
     print("  按 Ctrl+C 停止服务")
     print("=" * 60, flush=True)
 
@@ -82,6 +82,7 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         split_subdomain_output=cfg.split_subdomain_output,
         export_xlsx=cfg.export_xlsx,
         cache_mode="clear" if args.reset else args.cache_mode,
+        cache_dir=args.cache_dir,
         reset_progress=args.reset or (args.cache_mode == "clear"),
     )
 
@@ -149,11 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")
     p_crawl.add_argument(
         "--cache-mode",
-        choices=["supplement", "clear"],
+        choices=["new", "supplement", "clear"],
         default="supplement",
-        help="缓存策略: supplement(基于缓存补充抓取并生成新汇总表, 默认) | clear(清除缓存重新抓取)",
+        help="缓存策略: new(独立任务) | supplement(补抓最近的匹配任务，默认) | clear(清空匹配任务后重抓)",
     )
-    p_crawl.add_argument("--reset", action="store_true", help="等同于 --cache-mode clear，清空当前域名历史缓存重抓")
+    p_crawl.add_argument("--cache-dir", default="", help="指定要补抓或重抓的历史任务目录名")
+    p_crawl.add_argument("--reset", action="store_true", help="等同于 --cache-mode clear，清空匹配任务的缓存后重抓")
     return parser
 
 

@@ -201,6 +201,7 @@ class ResilientHttpClient:
         method: str = "GET",
         payload: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        validate: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         req_headers = {"Accept": "application/json"}
         data: bytes | None = None
@@ -209,5 +210,17 @@ class ResilientHttpClient:
             data = json.dumps(payload).encode("utf-8")
         if headers:
             req_headers.update(headers)
-        resp = self.request(url, method=method, headers=req_headers, data=data)
-        return json.loads(resp.body.decode("utf-8", errors="replace"))
+        attempts = self.retries if validate else 1
+        for attempt in range(1, attempts + 1):
+            resp = self.request(url, method=method, headers=req_headers, data=data)
+            try:
+                result = json.loads(resp.body)
+                if validate:
+                    if not isinstance(result, dict):
+                        raise ValueError("API 响应不是 JSON 对象")
+                    validate(result)
+                return result
+            except ValueError:
+                if attempt == attempts:
+                    raise
+                self._sleep_interruptible(min(15.0, 1.5 ** attempt))

@@ -21,8 +21,8 @@
 
 - **两阶段结构化爬取**：优先解析 `robots.txt` / Sitemap 与站内导航构建 `L1 → L2 → L3` 主结构树，再沿分支并发抓取分页与详情页，自动归纳泛化 URL 模板（如 `/blog/{year}/{slug}.html`）。
 - **实时 Web 控制台**：基于 SSE 实时推送进度、目录结构树、URL 明细与运行日志，随时支持 **暂停抓取 / 断点续传 / 停止并导出**。
-- **增量缓存与重抓**：自动识别历史站点缓存，支持 **基于缓存补充抓取 (`supplement`)** 跳过已抓页并合并生成新汇总表，或 **清空重抓 (`clear`)**。
-- **可视化多格式报表**：按单域名独立目录输出，内置含仪表盘与图表的 3-Sheet Excel、CSV、TXT、JSON 及 SQLite 持久化数据库。
+- **增量缓存与重抓**：从历史记录选择具体任务后，支持 **基于缓存补充抓取 (`supplement`)** 跳过已抓页并合并生成新汇总表，或 **清空重抓 (`clear`)**。
+- **可视化多格式报表**：按抓取任务独立目录输出，内置含仪表盘与图表的 3-Sheet Excel、CSV、TXT、JSON 及 SQLite 持久化数据库。
 - **零强依赖 & 可扩展**：Web 服务、爬虫引擎、解析器与存储完全基于 Python 3.9+ 标准库运行；内置站点适配器机制（如自动识别 `consumer.huawei.com/<site>/community/` 调用 SGW API 补全）。
 
 ---
@@ -40,14 +40,14 @@ flowchart LR
 
 | 模式 | 参数值 | 抓取边界 | 输出行为 |
 | :--- | :--- | :--- | :--- |
-| **根目录** | `root` | 当前主机根路径 `/` 起抓整站，不跨子域名 | 输出至 `output/<host>/` |
+| **根目录** | `root` | 当前主机根路径 `/` 起抓整站，不跨子域名 | 输出至独立任务目录 |
 | **跨子域名** | `subdomain` | 覆盖同主域及全部二级/多级子域名（`*.example.com`） | 支持按子域名自动拆分独立文件夹 |
 | **子目录** | `subpath` | 严格限定在入口或自定义路径前缀下（如 `/docs/`） | 仅保留该路径前缀内 URL 与结构 |
 
 ### 运行模式与缓存策略
 
 - **抓取模式 (`--mode`)**：`two_phase`（先主结构再详细，默认）｜`structure_only`（仅抓主结构）｜`sitemap_only`（Sitemap + 主结构）
-- **缓存策略 (`--cache-mode`)**：`supplement`（保留历史缓存、续跑队列、重扫新增并重建汇总表，默认）｜`clear`（清空历史库与旧报表，从零重抓）
+- **缓存策略 (`--cache-mode`)**：`supplement`（保留匹配任务的缓存、续跑队列、重扫新增并重建汇总表，CLI 默认）｜`clear`（清空匹配任务的库与旧报表，从零重抓）｜`new`（新建独立任务，Web 默认）
 
 ---
 
@@ -82,7 +82,7 @@ python3 run.py --open
 
 「高级设置 → 发现 JS 异步链接与分类卡片」默认开启。爬虫先从 HTML 的组件配置中提取分类卡片的跳转地址，再用 Chromium 执行页面脚本、等待异步内容并滚动触发懒加载。对没有普通链接的分类卡片，系统在隔离页面中识别新窗口、当前页导航和前端路由的目标地址，并按任务的目录、深度与 URL 去重规则继续抓取。URL 明细的来源列分别用 `component_link`、`rendered_link` 和 `card_navigation` 标记组件配置、渲染后的链接和卡片跳转。
 
-例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」和「基于缓存补充抓取」即可从现有商城入口重新发现链接。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值，环境变量为 `DISCOVER_JS_LINKS`。执行页面脚本需要 Playwright 和 Chromium。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接。运行概览会单独显示 JS 未完整渲染的页数。
+例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」后，路径前缀会自动填入 `/de/offer/`，也可以手动修改。点击「开始抓取」会创建独立任务。如需补抓，在「历史记录」中选择原任务，点击「增量补抓」。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值，环境变量为 `DISCOVER_JS_LINKS`。执行页面脚本需要 Playwright 和 Chromium。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接。运行概览会单独显示 JS 未完整渲染的页数。
 
 ### 单页爬虫模拟
 
@@ -154,7 +154,7 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 | `--structure-depth` / `--max-depth` | 阶段一主结构最大深度 / 阶段二全量最大深度 |
 | `--max-pages` | 最大抓取页面数（`0` 表示不限制） |
 | `--workers` / `--delay` | 并发线程数 / 请求礼貌延时（秒） |
-| `--cache-mode` / `--reset` | 缓存策略 `supplement` \| `clear`（`--reset` 等同于 `clear`） |
+| `--cache-mode` / `--reset` | 缓存策略 `new` \| `supplement` \| `clear`（`--reset` 等同于 `clear`） |
 | `--no-sitemap` / `--respect-robots` | 禁用 Sitemap 解析 / 严格遵守 `robots.txt` |
 | `--ignore-query` / `--no-adapters` | 忽略查询参数 / 禁用内置站点适配器 |
 
@@ -176,7 +176,9 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 
 ## 输出产物
 
-每次任务的结果统一落盘至 `output/<domain>/`（如 `output/www.example.com/`）：
+Web 每次点击「开始抓取」都会创建独立的 `output/<任务目录>/`。目录名包含域名、路径或范围以及唯一后缀。同一网址也可以有多份独立记录。历史任务的增量补抓、清空重抓和重新生成 Excel 均使用选中任务的原目录。跨子域名导出的分站报表保存在任务内的 `subdomains/<host>/`。旧版域名目录仍可从历史记录打开。
+
+CLI 使用 `--cache-mode new` 新建任务，使用 `--cache-dir <任务目录名>` 指定补抓或重抓的任务。CLI 的增量或重抓模式省略目录时，匹配入口网址、范围和有效路径前缀，选取最近创建的匹配任务。
 
 | 文件 | 格式 | 说明 |
 | :--- | :--- | :--- |

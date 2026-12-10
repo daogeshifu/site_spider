@@ -13,7 +13,9 @@ from .config import AppConfig
 from .crawler import SiteCrawler
 from .exporter import export_store
 from .models import CrawlRequest
+from .scope import ScopePolicy
 from .storage import SiteUrlStore
+from .task_output import saved_directory
 
 
 def _collect_domain_files(d_dir: Path) -> list[dict[str, Any]]:
@@ -47,6 +49,15 @@ def _collect_domain_files(d_dir: Path) -> list[dict[str, Any]]:
     return files
 
 
+def _collect_task_files(folder: Path) -> list[dict[str, Any]]:
+    files = _collect_domain_files(folder)
+    for sub in sorted((folder / "subdomains").glob("*")):
+        if sub.is_dir() and not sub.is_symlink():
+            for item in _collect_domain_files(sub):
+                files.append({**item, "name": f"subdomains/{sub.name}/{item['name']}"})
+    return files
+
+
 class TaskManager:
     """Manages active/recent crawl jobs, SSE subscribers, and saved single-domain output directories."""
 
@@ -54,6 +65,7 @@ class TaskManager:
         self.app_config = app_config
         self.app_config.output_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._tasks: dict[str, SiteCrawler] = {}
         self._active_task_id: str | None = None
         self._subscribers: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
@@ -85,36 +97,33 @@ class TaskManager:
                 subs.remove(q)
 
     def start_task(self, req: CrawlRequest) -> dict[str, Any]:
-        with self._lock:
-            # Prevent two concurrent jobs hammering the exact same domain DB
-            if self._active_task_id and self._active_task_id in self._tasks:
-                prev = self._tasks[self._active_task_id]
-                snap = prev.snapshot()
+        with self._start_lock:
+            previous = self.get_task()
+            if previous:
+                snap = previous.snapshot()
                 if snap.status in ("running", "pausing", "paused"):
                     raise RuntimeError(
                         f"当前已有进行中或暂停的任务 ({snap.domain_dir_name}, 状态: {snap.status})，请先停止该任务后再启动新任务。"
                     )
+                previous.wait_finished()
 
-        task_id = uuid.uuid4().hex[:10]
-        crawler = SiteCrawler(
-            task_id=task_id,
-            req=req,
-            app_config=self.app_config,
-            on_event=lambda et, data: self._broadcast(task_id, et, data),
-        )
-        with self._lock:
-            # Close old finished task DB handles if same domain to avoid lingering open handles
-            for old_id, old_crawler in list(self._tasks.items()):
-                if old_crawler.output_dir == crawler.output_dir:
-                    old_snap = old_crawler.snapshot()
-                    if old_snap.status in ("completed", "stopped", "error", "idle"):
-                        old_crawler.close()
+            task_id = uuid.uuid4().hex[:10]
+            crawler = SiteCrawler(
+                task_id=task_id,
+                req=req,
+                app_config=self.app_config,
+                on_event=lambda et, data: self._broadcast(task_id, et, data),
+            )
+            with self._lock:
+                # Keep recent live IDs available. Older jobs remain accessible from disk.
+                for old_id, old in list(self._tasks.items()):
+                    if old.output_dir == crawler.output_dir or len(self._tasks) >= 8:
+                        old.close()
                         del self._tasks[old_id]
-            self._tasks[task_id] = crawler
-            self._active_task_id = task_id
-
-        crawler.start()
-        return crawler.snapshot().to_dict()
+                self._tasks[task_id] = crawler
+                self._active_task_id = task_id
+                crawler.start()
+            return crawler.snapshot().to_dict()
 
     def get_task(self, task_id: str | None = None) -> SiteCrawler | None:
         with self._lock:
@@ -138,7 +147,7 @@ class TaskManager:
             return []
         domains: list[dict[str, Any]] = []
         for child in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if not child.is_dir() or child.name.startswith("."):
+            if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
                 continue
             summary_file = child / "summary.json"
             db_file = child / "site_urls.db"
@@ -191,9 +200,10 @@ class TaskManager:
             "last_scope": "",
             "xlsx_files": [],
         }
-        if not domain or "/" in domain or "\\" in domain or ".." in domain:
+        try:
+            d_dir = saved_directory(self.app_config.output_dir, domain)
+        except (ValueError, FileNotFoundError):
             return empty
-        d_dir = (self.app_config.output_dir / domain).resolve()
         db_path = d_dir / "site_urls.db"
         if not db_path.is_file():
             return empty
@@ -234,7 +244,7 @@ class TaskManager:
 
     def regenerate_domain_summary(self, domain: str) -> dict[str, Any]:
         """Re-export all summary reports (including styled+charted <domain>_summary.xlsx) from cached DB."""
-        d_dir = self._safe_domain_dir(domain)
+        d_dir = saved_directory(self.app_config.output_dir, domain)
         db_path = d_dir / "site_urls.db"
         if not db_path.is_file():
             raise FileNotFoundError(f"未找到缓存数据库: {db_path}")
@@ -251,8 +261,7 @@ class TaskManager:
             res = export_store(
                 store=store,
                 primary_output_dir=d_dir,
-                base_output_root=self.app_config.output_dir,
-                site_label=domain,
+                site_label=ScopePolicy.from_url(entry_url, scope).domain_dir_name,
                 entry_url=entry_url,
                 extra_meta={
                     "scope": scope,
@@ -267,21 +276,11 @@ class TaskManager:
         finally:
             store.close()
 
-    def _safe_domain_dir(self, domain: str) -> Path:
-        if not domain or "/" in domain or "\\" in domain or ".." in domain:
-            raise ValueError("非法域名目录名")
-        target = (self.app_config.output_dir / domain).resolve()
-        if target.parent != self.app_config.output_dir.resolve():
-            raise ValueError("非法路径访问")
-        if not target.exists() or not target.is_dir():
-            raise FileNotFoundError(f"未找到域名输出目录: {domain}")
-        return target
-
     def get_domain_overview(self, domain: str) -> dict[str, Any]:
-        d_dir = self._safe_domain_dir(domain)
+        d_dir = saved_directory(self.app_config.output_dir, domain)
         db_path = d_dir / "site_urls.db"
         summary_path = d_dir / "summary.json"
-        files = _collect_domain_files(d_dir)
+        files = _collect_task_files(d_dir)
 
         summary_data: dict[str, Any] = {}
         if summary_path.exists():
@@ -320,7 +319,7 @@ class TaskManager:
         }
 
     def query_domain_urls(self, domain: str, **kwargs: Any) -> dict[str, Any]:
-        d_dir = self._safe_domain_dir(domain)
+        d_dir = saved_directory(self.app_config.output_dir, domain)
         db_path = d_dir / "site_urls.db"
         if not db_path.exists():
             return {"total": 0, "page": 1, "page_size": 50, "items": []}
@@ -334,10 +333,13 @@ class TaskManager:
             store.close()
 
     def resolve_download_file(self, domain: str, filename: str) -> Path:
-        d_dir = self._safe_domain_dir(domain)
-        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        d_dir = saved_directory(self.app_config.output_dir, domain)
+        parts = filename.split("/")
+        if (len(parts) != 1 and not (len(parts) == 3 and parts[0] == "subdomains")) or any(
+            not part or part in (".", "..") or "\\" in part for part in parts
+        ):
             raise ValueError("非法文件名")
         target = (d_dir / filename).resolve()
-        if target.parent != d_dir.resolve() or not target.is_file():
+        if target != d_dir / filename or not target.is_file():
             raise FileNotFoundError(f"文件不存在: {filename}")
         return target

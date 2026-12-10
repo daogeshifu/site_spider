@@ -143,6 +143,11 @@ class SiteUrlStore:
             cleared_sitemaps = int(
                 cur.execute("DELETE FROM completed_tasks WHERE task_key LIKE 'sitemap:%';").rowcount or 0
             )
+            # Older Huawei adapters marked API-only discoveries as successful page visits.
+            cur.execute(
+                """UPDATE urls SET is_crawled = 0 WHERE is_crawled = 1 AND http_status = 0
+                   AND crawled_at = '' AND instr(sources, 'adapter:huawei_') > 0"""
+            )
             # 4. Re-queue seed URLs & shallow structure pages (depth <= 1) so newly published links are discovered,
             #    while already-crawled detail pages remain 'done' (cache hit).
             refreshed_struct = 0
@@ -232,7 +237,11 @@ class SiteUrlStore:
             )
             self._conn.commit()
 
-    def upsert_urls(self, rows: list[dict[str, Any]]) -> int:
+    def count_urls(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
+
+    def upsert_urls(self, rows: list[dict[str, Any]], max_urls: int = 0) -> int:
         """Insert or enrich discovered URLs with source merging and structure promotion."""
         if not rows:
             return 0
@@ -240,12 +249,17 @@ class SiteUrlStore:
         with self._lock:
             cur = self._conn.cursor()
             count = 0
+            remaining = max_urls - cur.execute("SELECT COUNT(*) FROM urls").fetchone()[0] if max_urls else None
             for r in rows:
                 url = r["url"]
                 existing = cur.execute(
                     "SELECT sources, phase, depth, is_crawled FROM urls WHERE url = ?;",
                     (url,),
                 ).fetchone()
+                if not existing and remaining is not None:
+                    if remaining <= 0:
+                        continue
+                    remaining -= 1
                 merged_src = merge_sources(existing[0] if existing else "", r.get("source", ""))
 
                 incoming_phase = r.get("phase") or "detail"

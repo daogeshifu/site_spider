@@ -10,9 +10,12 @@ import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from site_spider.config import AppConfig, load_config
+from site_spider.crawler import SiteCrawler
 from site_spider.exporter import build_summary_xlsx_name
+from site_spider.http_client import HttpResponse
 from site_spider.models import CrawlRequest
 from site_spider.parser import parse_html_page, parse_robots_txt, parse_sitemap_bytes
 from site_spider.scope import ScopePolicy, classify_url, extract_registrable_domain
@@ -230,6 +233,76 @@ class TestScopeAndParser(unittest.TestCase):
         )
 
 
+class TestIndependentTaskOutput(unittest.TestCase):
+    def test_split_exports_stay_with_the_parent_task(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(output_dir=Path(tmpdir), export_xlsx=False)
+            manager = TaskManager(cfg)
+            req = CrawlRequest("https://example.com/", scope="subdomain", export_xlsx=False)
+            crawler = SiteCrawler("split", req, cfg)
+            try:
+                hosts = ["a.example.com", "b.example.com"]
+                crawler.store.upsert_urls([{"url": f"https://{host}/", "host": host} for host in hosts])
+                files = crawler.export_snapshot()["files"]
+                folder = crawler.output_dir.name
+                for host in hosts:
+                    name = f"subdomains/{host}/urls.txt"
+                    self.assertIn(name, [item["name"] for item in files])
+                    self.assertIn(name, [item["name"] for item in manager.get_domain_overview(folder)["files"]])
+                    self.assertEqual(manager.resolve_download_file(folder, name).read_text().strip(), f"https://{host}/")
+                    self.assertFalse((Path(tmpdir) / host).exists())
+            finally:
+                crawler.close()
+
+    def test_new_tasks_and_targeted_history_operations(self):
+        host = "https://consumer.huawei.com"
+        offer = host + "/de/offer/"
+        community = host + "/de/community/"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(output_dir=Path(tmpdir), export_xlsx=False)
+            manager = TaskManager(cfg)
+
+            def crawl(url, **options):
+                req = CrawlRequest(url, use_sitemap=False, enable_site_adapters=False, discover_js_links=False,
+                                   export_xlsx=False, workers=1, delay=0, **options)
+                crawler = SiteCrawler("test", req, cfg)
+                try:
+                    with patch.object(crawler.client, "request", return_value=HttpResponse(
+                        url, 200, "text/html", b"<title>Test</title>", {}
+                    )):
+                        snap = crawler.run_blocking()
+                    self.assertEqual(snap.status, "completed", snap.error_message)
+                    return snap
+                finally:
+                    crawler.close()
+
+            first = crawl(offer)
+            other = crawl(community)
+            repeat = crawl(offer)
+            names = {first.domain_dir_name, other.domain_dir_name, repeat.domain_dir_name}
+            self.assertEqual(len(names), 3)
+            self.assertEqual(names, {item["domain"] for item in manager.list_saved_domains()})
+            self.assertEqual(repeat.cached_before_urls, 0)
+            self.assertEqual(crawl(offer, cache_mode="supplement", cache_dir=first.domain_dir_name).cached_before_urls, 1)
+            community_export = manager.resolve_download_file(other.domain_dir_name, "urls.txt")
+            self.assertEqual(community_export.read_text().splitlines(), [community])
+            with self.assertRaises(ValueError):
+                crawl(offer, cache_mode="clear", cache_dir=other.domain_dir_name)
+            reset = crawl(offer, cache_mode="clear", cache_dir=first.domain_dir_name)
+            self.assertEqual(reset.output_dir, first.output_dir)
+            self.assertEqual(reset.cached_before_urls, 0)
+            self.assertEqual(community_export.read_text().splitlines(), [community])
+            self.assertEqual(manager.get_domain_overview(repeat.domain_dir_name)["meta"]["cache_mode"], "new")
+
+            # Host-only archives remain accessible after a service restart.
+            archive = Path(tmpdir) / "consumer.huawei.com"
+            Path(other.output_dir).rename(archive)
+            self.assertEqual(manager.get_domain_overview(archive.name)["summary"]["entry_url"], community)
+            separate = crawl(community, cache_mode="supplement")
+            self.assertEqual(separate.cached_before_urls, 0)
+            self.assertEqual(crawl(community, cache_mode="supplement", cache_dir=archive.name).output_dir, str(archive.resolve()))
+
+
 class TestEndToEndServerAndPauseResume(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -282,7 +355,6 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                     payload={"url": target_blog, "scope": "subpath"},
                 )
                 self.assertEqual(prev["preview"]["subpath_prefix"], "/blog/")
-                expected_domain_dir = prev["preview"]["domain_dir_name"]
 
                 # 3. Start crawl in subpath mode
                 start_res = self._http_json(
@@ -298,6 +370,7 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                         "max_pages": 100,
                     },
                 )
+                expected_domain_dir = start_res["task"]["domain_dir_name"]
                 task_id = start_res["task"]["task_id"]
 
                 # 4. Pause mid-flight!
@@ -412,7 +485,6 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
             web_base = f"http://127.0.0.1:{web_port}"
             target_blog = f"http://127.0.0.1:{self.mock_port}/blog/"
             expected_xlsx = f"127.0.0.1_{self.mock_port}_blog_summary.xlsx"
-            domain_dir = Path(tmpdir) / f"127.0.0.1_{self.mock_port}"
 
             def wait_done(tid: str) -> dict:
                 for _ in range(100):
@@ -432,6 +504,7 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                     payload={"url": target_blog, "scope": "subpath", "delay": 0.01, "cache_mode": "supplement"},
                 )
                 t1 = wait_done(r1["task"]["task_id"])
+                domain_dir = Path(t1["output_dir"])
                 self.assertEqual(t1["xlsx_filename"], expected_xlsx)
                 base_count = t1["discovered_urls"]
                 self.assertGreaterEqual(base_count, 6)
@@ -441,7 +514,7 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                     web_base,
                     "/api/preview-scope",
                     method="POST",
-                    payload={"url": target_blog, "scope": "subpath"},
+                    payload={"url": target_blog, "scope": "subpath", "cache_mode": "supplement"},
                 )["preview"]
                 self.assertTrue(prev["cache_info"]["exists"])
                 self.assertEqual(prev["cache_info"]["discovered_urls"], base_count)
@@ -483,7 +556,7 @@ class TestEndToEndServerAndPauseResume(unittest.TestCase):
                 # 3. Verify regenerate-summary API works directly from cache
                 regen = self._http_json(
                     web_base,
-                    f"/api/domains/127.0.0.1_{self.mock_port}/regenerate-summary",
+                    f"/api/domains/{domain_dir.name}/regenerate-summary",
                     method="POST",
                 )
                 self.assertTrue(regen["ok"])

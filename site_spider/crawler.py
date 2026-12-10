@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import shutil
 import threading
 import time
 from collections import deque
@@ -23,6 +24,7 @@ from .simulation import network, renderer
 from .simulation.catalog import Agent
 from .simulation.robots import RobotsPolicy
 from .storage import SiteUrlStore
+from .task_output import open_task_directory
 
 PHASE_LABELS = {
     "init": "初始化与入口探测",
@@ -55,8 +57,8 @@ class SiteCrawler:
             custom_subpath=req.custom_subpath,
             exclude_extensions=app_config.exclude_extensions,
         )
-        self.output_dir: Path = app_config.output_dir / self.policy.domain_dir_name
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_mode = req.effective_cache_mode()
+        self.output_dir = open_task_directory(app_config.output_dir, self.policy, self._cache_mode, req.cache_dir)
         self.log_file_path: Path = self.output_dir / "crawl.log"
         self.store = SiteUrlStore(self.output_dir / "site_urls.db")
 
@@ -69,7 +71,6 @@ class SiteCrawler:
         self._export_lock = threading.Lock()
 
         # Live runtime tracking
-        self._cache_mode = req.effective_cache_mode()
         self._xlsx_filename = build_summary_xlsx_name(
             site_label=self.policy.domain_dir_name,
             entry_url=self.policy.entry_url,
@@ -182,7 +183,8 @@ class SiteCrawler:
             scope_description=self.policy.description,
             crawl_mode=self.req.crawl_mode,
             cache_mode=self._cache_mode,
-            domain_dir_name=self.policy.domain_dir_name,
+            domain_dir_name=self.output_dir.name,
+            subpath_prefix=self.policy.subpath_prefix,
             output_dir=str(self.output_dir),
             xlsx_filename=self._xlsx_filename,
             status=status,
@@ -338,7 +340,8 @@ class SiteCrawler:
                 "cache_mode": self._cache_mode,
                 "cached_before_urls": self._cached_before_urls,
                 "newly_added_urls": max(0, cur_total - self._cached_before_urls),
-                "domain_dir_name": self.policy.domain_dir_name,
+                "domain_dir_name": self.output_dir.name,
+                "subpath_prefix": self.policy.subpath_prefix,
                 "adapter_name": self._adapter_name,
                 "export_reason": reason,
                 "elapsed_seconds": round(self._active_elapsed_seconds(), 2),
@@ -346,7 +349,6 @@ class SiteCrawler:
             res = export_store(
                 store=self.store,
                 primary_output_dir=self.output_dir,
-                base_output_root=self.app_config.output_dir,
                 site_label=self.policy.domain_dir_name,
                 entry_url=self.policy.entry_url,
                 extra_meta=extra_meta,
@@ -908,9 +910,12 @@ class SiteCrawler:
             self.log("INFO", f"输出目录：{self.output_dir}")
 
             if self._cache_mode == "clear":
-                self.log("WARN", "已选择「清除缓存重新抓取」：正在清空该域名历史缓存与旧报表...")
+                self.log("WARN", "正在清空本任务的缓存与旧报表...")
                 self.store.clear_all()
                 self._cached_before_urls = 0
+                split_dir = self.output_dir / "subdomains"
+                if split_dir.is_dir() and not split_dir.is_symlink():
+                    shutil.rmtree(split_dir)
                 for old_file in list(self.output_dir.iterdir()):
                     if old_file.is_file() and (
                         old_file.name in ("urls.txt", "urls.csv", "summary.csv", "summary.json", "structure_tree.json")
@@ -936,12 +941,12 @@ class SiteCrawler:
                     )
                 else:
                     self.store.reset_in_progress_to_pending()
-                    self.log("INFO", f"该域名暂无历史缓存，将直接首次抓取并输出 {self._xlsx_filename}。")
+                    self.log("INFO", f"本任务从空缓存开始抓取，报告将保存为 {self._xlsx_filename}。")
 
             self.store.set_meta("entry_url", self.policy.entry_url)
             self.store.set_meta("scope", self.policy.scope)
             self.store.set_meta("scope_description", self.policy.description)
-            self.store.set_meta("domain_dir_name", self.policy.domain_dir_name)
+            self.store.set_meta("domain_dir_name", self.output_dir.name)
             self.store.set_meta("cache_mode", self._cache_mode)
             self.store.set_meta("request", self.req.to_dict())
 
@@ -1099,6 +1104,10 @@ class SiteCrawler:
         with self._state_lock:
             self._current_url = url
         self._emit_snapshot()
+
+    def wait_finished(self) -> None:
+        if self._thread is not None:
+            self._thread.join()
 
     def close(self) -> None:
         try:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -294,6 +296,15 @@ class ScopePolicy:
             return sanitize_domain_dirname(self.registrable_domain)
         return sanitize_domain_dirname(self.entry_netloc)
 
+    def task_folder_prefix(self, scope: str | None = None) -> str:
+        scope = scope or self.scope
+        host = self.registrable_domain if scope == "subdomain" else self.entry_netloc
+        prefix = self.subpath_prefix if scope == "subpath" else ""
+        label = re.sub(r"[^A-Za-z0-9_-]+", "_", prefix).strip("_") or scope
+        identity = json.dumps([self.entry_url, scope, prefix], ensure_ascii=False)
+        key = hashlib.sha256(identity.encode()).hexdigest()[:12]
+        return f"{sanitize_domain_dirname(host)[:80]}_{label[:48]}--{key}-"
+
     @property
     def description(self) -> str:
         if self.scope == "root":
@@ -344,25 +355,25 @@ class ScopePolicy:
             "entry_netloc": self.entry_netloc,
             "registrable_domain": self.registrable_domain,
             "subpath_prefix": self.subpath_prefix,
-            "domain_dir_name": self.domain_dir_name,
+            "domain_dir_name": self.task_folder_prefix() + "<任务编号>",
             "scopes": {
                 "root": {
                     "label": "根目录",
                     "rule": f"{self.scheme}://{self.entry_netloc}/*",
                     "seed": self.root_url,
-                    "output_folder": sanitize_domain_dirname(self.entry_netloc),
+                    "output_folder": self.task_folder_prefix("root") + "<任务编号>",
                 },
                 "subdomain": {
                     "label": "二级域名",
                     "rule": f"*.{self.registrable_domain}/* (含 {self.registrable_domain})",
                     "seed": self.entry_url,
-                    "output_folder": sanitize_domain_dirname(self.registrable_domain),
+                    "output_folder": self.task_folder_prefix("subdomain") + "<任务编号>",
                 },
                 "subpath": {
                     "label": "子目录",
                     "rule": f"{self.scheme}://{self.entry_netloc}{self.subpath_prefix}*",
                     "seed": self.entry_url,
-                    "output_folder": sanitize_domain_dirname(self.entry_netloc),
+                    "output_folder": self.task_folder_prefix("subpath") + "<任务编号>",
                 },
             },
         }

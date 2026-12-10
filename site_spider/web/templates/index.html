@@ -24,7 +24,7 @@
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#history"></use></svg>
           <span>历史记录</span>
         </label>
-        <select id="domainHistorySelect"><option value="">选择历史站点</option></select>
+        <select id="domainHistorySelect"><option value="">选择历史任务</option></select>
       </div>
     </div>
   </header>
@@ -78,7 +78,7 @@
             </div>
             <div id="customSubpathWrap" class="subpath-field">
               <label for="customSubpath">路径前缀 <small>可选</small></label>
-              <input id="customSubpath" type="text" placeholder="默认沿用网址路径，如 /docs/" autocomplete="off" spellcheck="false">
+              <input id="customSubpath" type="text" placeholder="根据目标网址自动填充，可手动修改" autocomplete="off" spellcheck="false">
             </div>
             <details id="urlMetaStrip" class="scope-preview hidden">
               <summary><svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg>查看匹配规则 <code id="metaHost">—</code></summary>
@@ -95,26 +95,6 @@
               </div>
             </details>
           </fieldset>
-
-          <div id="cacheStrategySection" class="cache-section">
-            <div class="field-heading">
-              <span class="field-label" id="cacheLabel">缓存策略</span>
-              <span id="cacheDetectBadge" class="cache-badge cache-badge-none"></span>
-            </div>
-            <div class="cache-grid" role="radiogroup" aria-labelledby="cacheLabel">
-              <label class="choice cache-card selected" data-cache-mode="supplement">
-                <input type="radio" name="cacheMode" value="supplement" checked>
-                <span class="choice-title">增量补抓</span>
-                <span class="choice-desc">保留已抓页面，补充新链接</span>
-              </label>
-              <label class="choice cache-card choice-danger" data-cache-mode="clear">
-                <input type="radio" name="cacheMode" value="clear">
-                <span class="choice-title">清空并重抓</span>
-                <span class="choice-desc">清除该域名的缓存和旧报表</span>
-              </label>
-            </div>
-            <a id="btnCacheQuickDownload" class="text-link hidden" href="#" download>下载已有 Excel</a>
-          </div>
         </div>
 
         <details id="advancedSettings" class="advanced">
@@ -149,7 +129,7 @@
         </details>
         <div id="outputFolderPreview" class="output-folder">
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"></use></svg>
-          <span>报告路径</span><code id="outputFolderPath">output/&lt;domain&gt;/&lt;domain&gt;_summary.xlsx</code>
+          <span>报告路径</span><code id="outputFolderPath">output/&lt;独立任务目录&gt;/</code>
         </div>
       </section>
 
@@ -215,7 +195,7 @@
       </div>
 
       <div id="historyActionBar" class="history-action-bar hidden">
-        <div><strong id="historyActionTitle">历史站点</strong><span id="historyActionDesc"></span></div>
+        <div><strong id="historyActionTitle">历史任务</strong><span id="historyActionDesc"></span></div>
         <div class="action-group">
           <button id="btnHistorySupplement" class="btn btn-secondary btn-sm" type="button">增量补抓</button>
           <button id="btnHistoryClearRecrawl" class="btn btn-danger btn-sm" type="button">清空缓存并重抓</button>
@@ -247,7 +227,7 @@
             <button id="btnCollapseAll" class="btn btn-secondary btn-sm" type="button">全部折叠</button>
           </div>
         </div>
-        <div id="structureTreeContainer" class="tree-container"><div class="empty-state">开始抓取或选择历史站点后，可查看栏目结构。</div></div>
+        <div id="structureTreeContainer" class="tree-container"><div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div></div>
       </div>
 
       <div class="tab-panel" id="tab-urls" role="tabpanel" aria-labelledby="view-urls" hidden>

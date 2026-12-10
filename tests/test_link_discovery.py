@@ -133,7 +133,7 @@ class TestLinkDiscovery(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as out, patch.object(renderer, "capture", side_effect=capture) as render:
             cfg = AppConfig(output_dir=Path(out), export_xlsx=False)
-            req = CrawlRequest(ENTRY, use_sitemap=False, enable_site_adapters=False, export_xlsx=False,
+            req = CrawlRequest(ENTRY, cache_mode="supplement", use_sitemap=False, enable_site_adapters=False, export_xlsx=False,
                                workers=2, delay=0, discover_js_links=False)
             for enabled in (False, True):
                 req.discover_js_links = enabled

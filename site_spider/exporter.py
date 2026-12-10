@@ -1203,7 +1203,6 @@ def export_dataset_to_dir(
 def export_store(
     store: SiteUrlStore,
     primary_output_dir: Path,
-    base_output_root: Path,
     site_label: str,
     entry_url: str,
     extra_meta: dict[str, Any] | None = None,
@@ -1228,13 +1227,11 @@ def export_store(
     if split_subdomains and len(hosts) > 1:
         for host in hosts:
             host_dir_name = sanitize_domain_dirname(host)
-            host_dir = base_output_root / host_dir_name
-            if host_dir.resolve() == primary_output_dir.resolve():
-                continue
+            host_dir = primary_output_dir / "subdomains" / host_dir_name
             host_rows = [r for r in all_rows if r["host"] == host]
             if not host_rows:
                 continue
-            export_dataset_to_dir(
+            split = export_dataset_to_dir(
                 rows=host_rows,
                 output_dir=host_dir,
                 site_label=host,
@@ -1248,7 +1245,10 @@ def export_store(
                 tree_data=None,
                 export_xlsx=export_xlsx,
             )
-            split_dirs.append(host_dir_name)
+            relative_dir = host_dir.relative_to(primary_output_dir).as_posix()
+            split_dirs.append(relative_dir)
+            for item in split["files"]:
+                primary_res["files"].append({**item, "name": f"{relative_dir}/{item['name']}"})
 
     primary_res["split_domain_dirs"] = split_dirs
     return primary_res

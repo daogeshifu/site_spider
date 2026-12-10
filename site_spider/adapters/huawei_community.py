@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import math
 import re
 from typing import Any, Callable
@@ -101,7 +102,31 @@ class HuaweiCommunityAdapter:
             "Referer": self.community_base,
         }
         url = self.sgw_api_base + endpoint
-        return self.client.get_json(url, method="POST", payload=body, headers=headers)
+
+        def validate(data: dict[str, Any]) -> None:
+            if data.get("resultCode") not in (None, 0, "0", ""):
+                raise ValueError(f"SGW resultCode={data['resultCode']}: {data.get('resultMsg', '')}")
+            if endpoint == "category_forums/1":
+                if not isinstance(data.get("categoryList"), list):
+                    raise ValueError("SGW 缺少栏目列表 categoryList")
+                return
+            topics = data.get("topics")
+            if payload["pageIndex"] == 1:
+                total = str(data.get("totalTopics"))
+                if not total.isascii() or not total.isdecimal():
+                    raise ValueError("SGW 首页缺少有效帖子总数 totalTopics")
+                if int(total) == 0 and topics == []:
+                    return
+                if int(total) == 0:
+                    raise ValueError("SGW 零总数与帖子列表不一致")
+            if not isinstance(topics, list) or not topics:
+                raise ValueError("SGW 应有帖子但分页为空")
+            for topic in topics:
+                tid = str(topic.get("topicId", "")) if isinstance(topic, dict) else ""
+                if not tid.isascii() or not tid.isdecimal():
+                    raise ValueError("SGW 帖子缺少有效 topicId")
+
+        return self.client.get_json(url, method="POST", payload=body, headers=headers, validate=validate)
 
     def extra_sitemaps(self) -> list[str]:
         return [f"{self.community_base}forum-sitemap.xml"]
@@ -141,7 +166,6 @@ class HuaweiCommunityAdapter:
                 "url_pattern": f"{base_pat}/",
                 "title": "HUAWEI Community Home",
                 "source": "adapter:huawei_structure",
-                "is_crawled": 1,
             },
             {
                 "url": f"{self.community_base}terms/",
@@ -156,7 +180,6 @@ class HuaweiCommunityAdapter:
                 "url_pattern": f"{base_pat}/terms/",
                 "title": "Community Terms",
                 "source": "adapter:huawei_structure",
-                "is_crawled": 1,
             },
             {
                 "url": f"{self.community_base}privacy/",
@@ -171,7 +194,6 @@ class HuaweiCommunityAdapter:
                 "url_pattern": f"{base_pat}/privacy/",
                 "title": "Community Privacy",
                 "source": "adapter:huawei_structure",
-                "is_crawled": 1,
             },
         ]
 
@@ -214,7 +236,6 @@ class HuaweiCommunityAdapter:
                             "parent_url": self.community_base,
                             "source": "adapter:huawei_category_api",
                             "extra_json": {"forum_id": fid, "category_type": cat_type},
-                            "is_crawled": 1,
                         }
                     )
                     forums.append(
@@ -250,11 +271,11 @@ class HuaweiCommunityAdapter:
                                 "parent_url": f_url,
                                 "source": "adapter:huawei_category_api",
                                 "extra_json": {"forum_id": fid, "subforum_id": str(sfid)},
-                                "is_crawled": 1,
                             }
                         )
 
         self.forums = forums
+        rows = [row for row in rows if self.policy.allows(row["url"])]
         store.upsert_urls(rows)
         on_progress(self.community_base)
         log(
@@ -262,6 +283,39 @@ class HuaweiCommunityAdapter:
             f"[Huawei 适配器] 主结构拉取完成：{len(categories)} 个一级分类，{len(forums)} 个二级版块，共 {len(rows)} 条结构 URL。",
         )
         return len(rows)
+
+    def _topic_rows(
+        self,
+        topics: list[dict[str, Any]],
+        forum_lookup: dict[str, dict[str, Any]],
+        default_fid: str,
+        source: str,
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for topic in topics:
+            tid = topic["topicId"]
+            url = f"{self.community_base}details/topicId-{tid}/"
+            if not self.policy.allows(url):
+                continue
+            fid = str(topic.get("forumId") or default_fid)
+            forum = forum_lookup.get(fid, {})
+            rows.append({
+                "url": url,
+                "host": "consumer.huawei.com",
+                "path": urlsplit(url).path,
+                "depth": 3,
+                "phase": "detail",
+                "page_type": "topic",
+                "l1": forum.get("category_name") or topic.get("categoryName") or "",
+                "l2": forum.get("forum_name") or topic.get("forumName") or "",
+                "url_pattern": self.community_base + "details/topicId-{id}/",
+                "title": str(topic.get("subject") or ""),
+                "parent_url": forum.get("url") or self.community_base,
+                "lastmod": _ms_to_iso(topic.get("createDate")),
+                "source": source,
+                "extra_json": {"forum_id": fid, "topic_id": tid},
+            })
+        return rows
 
     def collect_details(
         self,
@@ -272,104 +326,69 @@ class HuaweiCommunityAdapter:
         pause_check: Callable[[], None],
         should_stop: Callable[[], bool],
     ) -> int:
-        """Phase 2 enrichment: paginate topics under each discovered forum (pause/stop safe)."""
-        if not self.forums:
-            return 0
-
+        """Collect board and site-wide feeds, checkpointing only complete, valid pages."""
         page_size = 200
-        base_pat = f"https://consumer.huawei.com/{self.site}/community/details/topicId-{{id}}/"
-        total_collected = 0
-        log("STAGE", f"[Huawei 适配器] 开始顺着 {len(self.forums)} 个主结构版块拉取帖子详情 URL...")
+        forums = {f["forum_id"]: f for f in self.forums}
+        feeds = []
+        for fid, forum in forums.items():
+            feeds.append((
+                {"forumId": int(fid) if fid.isdigit() else fid},
+                f"forum:{fid}", f"{forum['forum_name']} ({fid})", "adapter:huawei_forum_api",
+            ))
+        if self.policy.allows(self.community_base):
+            for qt in (0, 3):
+                feeds.append((
+                    {"queryType": qt}, f"global:{qt}", f"全站列表 queryType={qt}",
+                    f"adapter:huawei_global_qt{qt}_api",
+                ))
 
-        for idx, forum in enumerate(self.forums, start=1):
-            if should_stop():
-                break
-            pause_check()
-            if max_urls > 0 and store.get_stats()["discovered_urls"] >= max_urls:
-                log("INFO", f"[Huawei 适配器] 已达到最大 URL 限制 ({max_urls})，停止继续翻页。")
-                break
-
-            fid = forum["forum_id"]
-            fname = forum["forum_name"]
-            cat_name = forum["category_name"]
-            fid_val: int | str = int(fid) if fid.isdigit() else fid
-
-            try:
-                first_res = self._post_api(
-                    "topics/1",
-                    {"forumId": fid_val, "pageIndex": 1, "pageSize": page_size, "sortMethod": 1},
-                )
-            except CrawlStoppedError:
-                raise
-            except Exception as exc:
-                log("WARN", f"[Huawei 适配器] 版块 {fname}({fid}) 第1页失败: {exc}")
-                continue
-
-            total_topics = int(first_res.get("totalTopics") or 0)
-            total_pages = max(1, math.ceil(total_topics / page_size)) if total_topics > 0 else 0
-            log(
-                "INFO",
-                f"[Huawei 适配器] [{idx}/{len(self.forums)}] {cat_name} > {fname}: 约 {total_topics} 条帖子 ({total_pages} 页)",
-            )
-
-            for p in range(1, total_pages + 1):
-                if should_stop():
-                    break
+        collected = 0
+        failed_pages = 0
+        for query, feed_key, label, source in feeds:
+            page = 1
+            pages = 1
+            checkpoint = ""
+            while page <= pages:
                 pause_check()
-                if max_urls > 0 and store.get_stats()["discovered_urls"] >= max_urls:
-                    break
+                if should_stop():
+                    raise CrawlStoppedError("Task stopped")
+                if max_urls and store.count_urls() >= max_urls:
+                    log("INFO", f"[Huawei 适配器] 已达 URL 上限 {max_urls}，停止翻页。")
+                    return collected
 
-                task_key = f"huawei:{self.site}:forum:{fid}:p={p}"
-                if store.is_task_done(task_key):
+                if page > 1 and store.is_task_done(f"{checkpoint}:p={page}"):
+                    page += 1
+                    continue
+                on_progress(f"{label} (page {page}/{pages})")
+                try:
+                    res = self._post_api(
+                        "topics/1",
+                        {**query, "pageIndex": page, "pageSize": page_size, "sortMethod": 1},
+                    )
+                except CrawlStoppedError:
+                    raise
+                except Exception as exc:
+                    failed_pages += 1
+                    log("WARN", f"[Huawei 适配器] {label} 第 {page} 页失败，保留待补抓：{exc}")
+                    page += 1
                     continue
 
-                if p == 1:
-                    res = first_res
-                else:
-                    try:
-                        res = self._post_api(
-                            "topics/1",
-                            {"forumId": fid_val, "pageIndex": p, "pageSize": page_size, "sortMethod": 1},
-                        )
-                    except CrawlStoppedError:
-                        raise
-                    except Exception as exc:
-                        log("WARN", f"[Huawei 适配器] 版块 {fname}({fid}) 第 {p} 页失败: {exc}")
-                        continue
+                topics = res["topics"]
+                if page == 1:
+                    total = int(res["totalTopics"])
+                    pages = math.ceil(total / page_size)
+                    log("INFO", f"[Huawei 适配器] {label}：接口报告 {total} 条帖子（{pages} 页）")
+                    # A changed first page or total shifts page boundaries in the live feed.
+                    first_ids = ",".join(str(t["topicId"]) for t in topics)
+                    signature = hashlib.sha256(first_ids.encode()).hexdigest()[:16]
+                    checkpoint = f"huawei:{self.site}:{feed_key}:ps={page_size}:total={total}:{signature}"
+                rows = self._topic_rows(topics, forums, str(query.get("forumId", "")), source)
+                written = store.upsert_urls(rows, max_urls=max_urls)
+                collected += written
+                if topics and written == len(topics):
+                    store.mark_task_done(f"{checkpoint}:p={page}", written)
+                page += 1
 
-                topics = res.get("topics") or []
-                rows: list[dict[str, Any]] = []
-                for t in topics:
-                    tid = t.get("topicId")
-                    if tid is None:
-                        continue
-                    t_url = f"{self.community_base}details/topicId-{tid}/"
-                    if not self.policy.allows(t_url):
-                        continue
-                    rows.append(
-                        {
-                            "url": t_url,
-                            "host": "consumer.huawei.com",
-                            "path": f"/{self.site}/community/details/topicId-{tid}/",
-                            "depth": 3,
-                            "phase": "detail",
-                            "page_type": "topic",
-                            "l1": cat_name,
-                            "l2": fname,
-                            "l3": "",
-                            "url_pattern": base_pat,
-                            "title": str(t.get("subject") or ""),
-                            "parent_url": forum["url"],
-                            "lastmod": _ms_to_iso(t.get("createDate")),
-                            "source": "adapter:huawei_forum_api",
-                            "extra_json": {"forum_id": fid, "topic_id": tid},
-                            "is_crawled": 1,
-                        }
-                    )
-                if rows:
-                    store.upsert_urls(rows)
-                    total_collected += len(rows)
-                store.mark_task_done(task_key, len(rows))
-                on_progress(f"{forum['url']} (page {p}/{total_pages})")
-
-        return total_collected
+        if failed_pages:
+            log("WARN", f"[Huawei 适配器] {failed_pages} 个列表请求未完成，可基于缓存补抓。")
+        return collected

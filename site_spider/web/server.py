@@ -18,6 +18,7 @@ from ..scope import ScopePolicy
 from ..simulation.catalog import BY_ID
 from ..simulation.runner import simulate
 from ..task_manager import TaskManager
+from ..task_output import find_task_cache
 from .crawler_views import crawler_page
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -290,7 +291,16 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     entry_url=policy.entry_url,
                     scope=policy.scope,
                 )
-                preview["cache_info"] = self.server.manager.inspect_domain_cache(policy.domain_dir_name)
+                # A preview must never allocate a folder or open another task's cache.
+                root = self.server.app_config.output_dir
+                selected = str(body.get("cache_dir") or "")
+                cached = None
+                if selected or body.get("cache_mode") in ("clear", "supplement"):
+                    cached = find_task_cache(root, policy, selected)
+                if cached:
+                    preview["domain_dir_name"] = cached.name
+                    preview["scopes"][policy.scope]["output_folder"] = cached.name
+                preview["cache_info"] = self.server.manager.inspect_domain_cache(cached.name if cached else "")
                 self._send_json({"ok": True, "preview": preview})
                 return
 
@@ -302,8 +312,8 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     return
                 raw_cache_mode = str(body.get("cache_mode") or "").strip().lower()
                 reset_flag = bool(body.get("reset_progress", False))
-                if raw_cache_mode not in ("supplement", "clear"):
-                    raw_cache_mode = "clear" if reset_flag else "supplement"
+                if raw_cache_mode not in ("new", "supplement", "clear"):
+                    raw_cache_mode = "clear" if reset_flag else "new"
 
                 req = CrawlRequest(
                     url=url,
@@ -325,6 +335,7 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     split_subdomain_output=bool(body.get("split_subdomain_output", cfg.split_subdomain_output)),
                     export_xlsx=bool(body.get("export_xlsx", cfg.export_xlsx)),
                     cache_mode=raw_cache_mode,
+                    cache_dir=str(body.get("cache_dir") or ""),
                     reset_progress=(raw_cache_mode == "clear"),
                 )
                 snap = self.server.manager.start_task(req)
@@ -362,6 +373,8 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     return
 
             self._send_error_json(404, f"未知接口: {path}")
+        except FileNotFoundError as exc:
+            self._send_error_json(404, str(exc))
         except ValueError as exc:
             self._send_error_json(400, str(exc))
         except RuntimeError as exc:
