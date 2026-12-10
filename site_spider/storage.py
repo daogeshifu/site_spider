@@ -1,28 +1,62 @@
-"""Thread-safe SQLite storage with URL deduplication, resume queue, and live tree queries."""
+"""Thread-safe SQLite storage with URL deduplication, resume queue, read-only history inspection, and SQL tree aggregation."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
-from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .models import merge_sources, utc_now_iso
+from .scope import ScopePolicy
+
+_PROTECTED_PAGE_TYPES = ("home", "forum", "gallery", "subforum", "topic")
+_CHUNK_SIZE = 400
 
 
 class SiteUrlStore:
-    """SQLite database per single domain supporting crash/pause-safe resume & live UI queries."""
+    """SQLite database per task supporting crash/pause-safe resume, read-only inspection, and fast live queries."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._init_schema()
+        self._closed = False
+        self._stats_dirty = True
+        self._stats_cache: dict[str, Any] | None = None
+
+        if read_only:
+            self._conn = sqlite3.connect(
+                db_path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                check_same_thread=False,
+                timeout=15.0,
+            )
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._url_columns = self._inspect_columns("urls")
+            self._queue_columns = self._inspect_columns("crawl_queue")
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._init_schema()
+            self._url_columns = self._inspect_columns("urls")
+            self._queue_columns = self._inspect_columns("crawl_queue")
+
+    def _inspect_columns(self, table: str) -> set[str]:
+        try:
+            rows = self._conn.execute(f"PRAGMA table_info({table});").fetchall()
+            return {str(r[1]) for r in rows}
+        except sqlite3.OperationalError:
+            return set()
+
+    def _mark_dirty(self) -> None:
+        self._stats_dirty = True
+        self._stats_cache = None
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -42,6 +76,7 @@ class SiteUrlStore:
                     title          TEXT DEFAULT '',
                     anchor_text    TEXT DEFAULT '',
                     parent_url     TEXT DEFAULT '',
+                    canonical_url  TEXT DEFAULT '',
                     http_status    INTEGER DEFAULT 0,
                     content_type   TEXT DEFAULT '',
                     outlinks_count INTEGER DEFAULT 0,
@@ -59,7 +94,9 @@ class SiteUrlStore:
                 CREATE INDEX IF NOT EXISTS idx_urls_host ON urls(host);
                 CREATE INDEX IF NOT EXISTS idx_urls_l1 ON urls(l1);
                 CREATE INDEX IF NOT EXISTS idx_urls_l1_l2 ON urls(l1, l2);
+                CREATE INDEX IF NOT EXISTS idx_urls_l1_l2_l3 ON urls(l1, l2, l3);
                 CREATE INDEX IF NOT EXISTS idx_urls_crawled ON urls(is_crawled);
+                CREATE INDEX IF NOT EXISTS idx_urls_pattern ON urls(url_pattern);
 
                 CREATE TABLE IF NOT EXISTS crawl_queue (
                     url         TEXT PRIMARY KEY,
@@ -68,6 +105,7 @@ class SiteUrlStore:
                     phase       TEXT NOT NULL,
                     parent_url  TEXT DEFAULT '',
                     anchor_text TEXT DEFAULT '',
+                    url_pattern TEXT DEFAULT '',
                     status      TEXT NOT NULL DEFAULT 'pending',
                     updated_at  TEXT NOT NULL
                 );
@@ -87,7 +125,43 @@ class SiteUrlStore:
                 );
                 """
             )
+            # Smooth migration for older databases
+            url_cols = self._inspect_columns("urls")
+            if "canonical_url" not in url_cols:
+                self._conn.execute("ALTER TABLE urls ADD COLUMN canonical_url TEXT DEFAULT '';")
+            queue_cols = self._inspect_columns("crawl_queue")
+            if "url_pattern" not in queue_cols:
+                self._conn.execute("ALTER TABLE crawl_queue ADD COLUMN url_pattern TEXT DEFAULT '';")
             self._conn.commit()
+            self._mark_dirty()
+
+    def import_legacy_subpath(self, root: Path, policy: ScopePolicy) -> int:
+        """Copy only this scope's URLs and queue from one consistent read-only snapshot."""
+        legacy = root / policy.domain_dir_name
+        source_db = legacy / "site_urls.db"
+        if (
+            policy.scope != "subpath"
+            or legacy.is_symlink()
+            or source_db.is_symlink()
+            or not source_db.is_file()
+            or source_db.resolve() == self.db_path.resolve()
+        ):
+            return 0
+        with self._lock, closing(sqlite3.connect(source_db.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+            src.create_function("in_scope", 1, policy.allows)
+            src.execute("BEGIN")
+            with self._conn:
+                for table in ("urls", "crawl_queue"):
+                    columns = [r[1] for r in src.execute(f"PRAGMA table_info({table})")]
+                    names = ", ".join(
+                        r[1] for r in self._conn.execute(f"PRAGMA table_info({table})") if r[1] in columns
+                    )
+                    rows = src.execute(f"SELECT {names} FROM {table} WHERE in_scope(url)")
+                    placeholders = ", ".join("?" for _ in rows.description)
+                    self._conn.executemany(f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({placeholders})", rows)
+                self._conn.execute("UPDATE crawl_queue SET status = 'pending' WHERE status = 'in_progress'")
+            self._mark_dirty()
+            return int(self._conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
 
     def clear_all(self) -> None:
         """Reset all URLs, queue items, and checkpoints for a fresh crawl."""
@@ -100,6 +174,7 @@ class SiteUrlStore:
                 """
             )
             self._conn.commit()
+            self._mark_dirty()
 
     def reset_in_progress_to_pending(self) -> int:
         """Recover any in_progress queue items after pause/interruption."""
@@ -109,6 +184,7 @@ class SiteUrlStore:
                 (utc_now_iso(),),
             )
             self._conn.commit()
+            self._mark_dirty()
             return int(cur.rowcount or 0)
 
     def prepare_supplement(
@@ -121,10 +197,11 @@ class SiteUrlStore:
         now = utc_now_iso()
         with self._lock:
             cur = self._conn.cursor()
-            # 1. Recover interrupted in_progress tasks
+            # 1. Recover interrupted in_progress tasks & previously pattern-capped items
             recovered = int(
                 cur.execute(
-                    "UPDATE crawl_queue SET status = 'pending', updated_at = ? WHERE status = 'in_progress';",
+                    "UPDATE crawl_queue SET status = 'pending', updated_at = ? "
+                    "WHERE status IN ('in_progress', 'skipped_pattern_limit');",
                     (now,),
                 ).rowcount
                 or 0
@@ -143,13 +220,12 @@ class SiteUrlStore:
             cleared_sitemaps = int(
                 cur.execute("DELETE FROM completed_tasks WHERE task_key LIKE 'sitemap:%';").rowcount or 0
             )
-            # Older Huawei adapters marked API-only discoveries as successful page visits.
+            # Repair legacy adapter rows that marked API-only discoveries as crawled without an HTTP fetch.
             cur.execute(
                 """UPDATE urls SET is_crawled = 0 WHERE is_crawled = 1 AND http_status = 0
-                   AND crawled_at = '' AND instr(sources, 'adapter:huawei_') > 0"""
+                   AND crawled_at = '' AND instr(sources, 'adapter:') > 0"""
             )
-            # 4. Re-queue seed URLs & shallow structure pages (depth <= 1) so newly published links are discovered,
-            #    while already-crawled detail pages remain 'done' (cache hit).
+            # 4. Re-queue seed URLs & shallow structure pages (depth <= 1) so newly published links are discovered.
             refreshed_struct = 0
             if refresh_structure:
                 refreshed_struct = int(
@@ -173,6 +249,7 @@ class SiteUrlStore:
                     (now, seed),
                 )
             self._conn.commit()
+            self._mark_dirty()
         return {
             "recovered_in_progress": recovered,
             "retried_failed": retried_failed,
@@ -194,9 +271,12 @@ class SiteUrlStore:
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT value FROM crawl_meta WHERE key = ?;", (key,)
-            ).fetchone()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM crawl_meta WHERE key = ?;", (key,)
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return default
         if not row:
             return default
         raw = row[0]
@@ -207,7 +287,10 @@ class SiteUrlStore:
 
     def get_all_meta(self) -> dict[str, Any]:
         with self._lock:
-            rows = self._conn.execute("SELECT key, value FROM crawl_meta;").fetchall()
+            try:
+                rows = self._conn.execute("SELECT key, value FROM crawl_meta;").fetchall()
+            except sqlite3.OperationalError:
+                return {}
         out: dict[str, Any] = {}
         for k, v in rows:
             try:
@@ -241,74 +324,66 @@ class SiteUrlStore:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
 
+    def count_crawled_details_by_pattern(self) -> dict[str, int]:
+        """Count already-crawled detail pages grouped by generalized url_pattern."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT url_pattern, COUNT(*)
+                FROM urls
+                WHERE phase != 'structure' AND is_crawled = 1 AND url_pattern != ''
+                GROUP BY url_pattern;
+                """
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
     def upsert_urls(self, rows: list[dict[str, Any]], max_urls: int = 0) -> int:
-        """Insert or enrich discovered URLs with source merging and structure promotion."""
+        """Batch-insert or enrich discovered URLs with source merging and structure promotion."""
         if not rows:
             return 0
         now = utc_now_iso()
+        protected_sql = ", ".join(f"'{t}'" for t in _PROTECTED_PAGE_TYPES)
         with self._lock:
             cur = self._conn.cursor()
+            existing_map: dict[str, tuple[str, str, int, int]] = {}
+            unique_urls = list(dict.fromkeys(r["url"] for r in rows))
+            for i in range(0, len(unique_urls), _CHUNK_SIZE):
+                chunk = unique_urls[i : i + _CHUNK_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                for row in cur.execute(
+                    f"SELECT url, sources, phase, depth, is_crawled FROM urls WHERE url IN ({ph});",
+                    chunk,
+                ).fetchall():
+                    existing_map[str(row[0])] = (str(row[1] or ""), str(row[2] or "detail"), int(row[3] or 0), int(row[4] or 0))
+
+            remaining = max_urls - int(cur.execute("SELECT COUNT(*) FROM urls").fetchone()[0]) if max_urls else None
             count = 0
-            remaining = max_urls - cur.execute("SELECT COUNT(*) FROM urls").fetchone()[0] if max_urls else None
+            params_batch: list[tuple[Any, ...]] = []
             for r in rows:
                 url = r["url"]
-                existing = cur.execute(
-                    "SELECT sources, phase, depth, is_crawled FROM urls WHERE url = ?;",
-                    (url,),
-                ).fetchone()
-                if not existing and remaining is not None:
+                existing = existing_map.get(url)
+                if existing is None and remaining is not None:
                     if remaining <= 0:
                         continue
                     remaining -= 1
                 merged_src = merge_sources(existing[0] if existing else "", r.get("source", ""))
 
                 incoming_phase = r.get("phase") or "detail"
-                if existing:
-                    # Preserve 'structure' classification once discovered as main structure
+                if existing is not None:
                     final_phase = "structure" if (existing[1] == "structure" or incoming_phase == "structure") else incoming_phase
-                    final_depth = min(int(existing[2]), int(r.get("depth", existing[2])))
+                    final_depth = min(existing[2], int(r.get("depth", existing[2])))
                 else:
                     final_phase = incoming_phase
                     final_depth = int(r.get("depth", 0))
+
+                # Keep in-batch state coherent when the same URL appears multiple times in rows
+                existing_map[url] = (merged_src, final_phase, final_depth, int(r.get("is_crawled") or (existing[3] if existing else 0)))
 
                 extra_raw = r.get("extra_json", "")
                 if isinstance(extra_raw, dict):
                     extra_raw = json.dumps(extra_raw, ensure_ascii=False)
 
-                cur.execute(
-                    """
-                    INSERT INTO urls (
-                        url, host, path, depth, phase, page_type,
-                        l1, l2, l3, url_pattern, title, anchor_text,
-                        parent_url, http_status, content_type, outlinks_count,
-                        lastmod, sources, extra_json, is_crawled, error_msg,
-                        first_seen_at, crawled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(url) DO UPDATE SET
-                        depth = ?,
-                        phase = ?,
-                        page_type = CASE
-                            WHEN urls.page_type IN ('home', 'forum', 'gallery', 'subforum', 'topic') THEN urls.page_type
-                            WHEN excluded.page_type != '' AND excluded.page_type != 'other' THEN excluded.page_type
-                            ELSE urls.page_type
-                        END,
-                        l1 = CASE WHEN excluded.l1 != '' THEN excluded.l1 ELSE urls.l1 END,
-                        l2 = CASE WHEN excluded.l2 != '' THEN excluded.l2 ELSE urls.l2 END,
-                        l3 = CASE WHEN excluded.l3 != '' THEN excluded.l3 ELSE urls.l3 END,
-                        url_pattern = CASE WHEN excluded.url_pattern != '' THEN excluded.url_pattern ELSE urls.url_pattern END,
-                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE urls.title END,
-                        anchor_text = CASE WHEN urls.anchor_text = '' AND excluded.anchor_text != '' THEN excluded.anchor_text ELSE urls.anchor_text END,
-                        parent_url = CASE WHEN urls.parent_url = '' AND excluded.parent_url != '' THEN excluded.parent_url ELSE urls.parent_url END,
-                        http_status = CASE WHEN excluded.http_status > 0 THEN excluded.http_status ELSE urls.http_status END,
-                        content_type = CASE WHEN excluded.content_type != '' THEN excluded.content_type ELSE urls.content_type END,
-                        outlinks_count = CASE WHEN excluded.outlinks_count > urls.outlinks_count THEN excluded.outlinks_count ELSE urls.outlinks_count END,
-                        lastmod = CASE WHEN excluded.lastmod != '' THEN excluded.lastmod ELSE urls.lastmod END,
-                        sources = ?,
-                        extra_json = CASE WHEN excluded.extra_json != '' THEN excluded.extra_json ELSE urls.extra_json END,
-                        is_crawled = CASE WHEN excluded.is_crawled != 0 THEN excluded.is_crawled ELSE urls.is_crawled END,
-                        error_msg = CASE WHEN excluded.is_crawled = 1 THEN '' WHEN excluded.error_msg != '' THEN excluded.error_msg ELSE urls.error_msg END,
-                        crawled_at = CASE WHEN excluded.crawled_at != '' THEN excluded.crawled_at ELSE urls.crawled_at END;
-                    """,
+                params_batch.append(
                     (
                         url,
                         str(r.get("host") or ""),
@@ -323,6 +398,7 @@ class SiteUrlStore:
                         str(r.get("title") or ""),
                         str(r.get("anchor_text") or ""),
                         str(r.get("parent_url") or ""),
+                        str(r.get("canonical_url") or ""),
                         int(r.get("http_status") or 0),
                         str(r.get("content_type") or ""),
                         int(r.get("outlinks_count") or 0),
@@ -336,20 +412,80 @@ class SiteUrlStore:
                         final_depth,
                         final_phase,
                         merged_src,
-                    ),
+                    )
                 )
                 count += 1
+
+            if params_batch:
+                cur.executemany(
+                    f"""
+                    INSERT INTO urls (
+                        url, host, path, depth, phase, page_type,
+                        l1, l2, l3, url_pattern, title, anchor_text,
+                        parent_url, canonical_url, http_status, content_type, outlinks_count,
+                        lastmod, sources, extra_json, is_crawled, error_msg,
+                        first_seen_at, crawled_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET
+                        depth = ?,
+                        phase = ?,
+                        page_type = CASE
+                            WHEN urls.page_type IN ({protected_sql}) THEN urls.page_type
+                            WHEN excluded.page_type != '' AND excluded.page_type != 'other' THEN excluded.page_type
+                            ELSE urls.page_type
+                        END,
+                        l1 = CASE WHEN excluded.l1 != '' THEN excluded.l1 ELSE urls.l1 END,
+                        l2 = CASE WHEN excluded.l2 != '' THEN excluded.l2 ELSE urls.l2 END,
+                        l3 = CASE WHEN excluded.l3 != '' THEN excluded.l3 ELSE urls.l3 END,
+                        url_pattern = CASE WHEN excluded.url_pattern != '' THEN excluded.url_pattern ELSE urls.url_pattern END,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE urls.title END,
+                        anchor_text = CASE WHEN urls.anchor_text = '' AND excluded.anchor_text != '' THEN excluded.anchor_text ELSE urls.anchor_text END,
+                        parent_url = CASE WHEN urls.parent_url = '' AND excluded.parent_url != '' THEN excluded.parent_url ELSE urls.parent_url END,
+                        canonical_url = CASE WHEN excluded.canonical_url != '' THEN excluded.canonical_url ELSE urls.canonical_url END,
+                        http_status = CASE WHEN excluded.http_status > 0 THEN excluded.http_status ELSE urls.http_status END,
+                        content_type = CASE WHEN excluded.content_type != '' THEN excluded.content_type ELSE urls.content_type END,
+                        outlinks_count = CASE WHEN excluded.outlinks_count > urls.outlinks_count THEN excluded.outlinks_count ELSE urls.outlinks_count END,
+                        lastmod = CASE WHEN excluded.lastmod != '' THEN excluded.lastmod ELSE urls.lastmod END,
+                        sources = ?,
+                        extra_json = CASE WHEN excluded.extra_json != '' THEN excluded.extra_json ELSE urls.extra_json END,
+                        is_crawled = CASE WHEN excluded.is_crawled != 0 THEN excluded.is_crawled ELSE urls.is_crawled END,
+                        error_msg = CASE WHEN excluded.is_crawled = 1 THEN '' WHEN excluded.error_msg != '' THEN excluded.error_msg ELSE urls.error_msg END,
+                        crawled_at = CASE WHEN excluded.crawled_at != '' THEN excluded.crawled_at ELSE urls.crawled_at END;
+                    """,
+                    params_batch,
+                )
             self._conn.commit()
+            self._mark_dirty()
             return count
 
     def enqueue_many(self, items: list[dict[str, Any]]) -> int:
-        """Add URLs to persistent crawl queue; promotes pending items to structure if higher priority."""
+        """Batch-add URLs to persistent crawl queue; promotes pending items to structure if higher priority."""
         if not items:
             return 0
         now = utc_now_iso()
         with self._lock:
             cur = self._conn.cursor()
+            existing_map: dict[str, tuple[str, str, int, int, str]] = {}
+            unique_urls = list(dict.fromkeys(it["url"] for it in items))
+            for i in range(0, len(unique_urls), _CHUNK_SIZE):
+                chunk = unique_urls[i : i + _CHUNK_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                for row in cur.execute(
+                    f"SELECT url, status, phase, priority, depth, url_pattern FROM crawl_queue WHERE url IN ({ph});",
+                    chunk,
+                ).fetchall():
+                    existing_map[str(row[0])] = (
+                        str(row[1]),
+                        str(row[2]),
+                        int(row[3]),
+                        int(row[4]),
+                        str(row[5] or ""),
+                    )
+
             added = 0
+            to_insert: list[tuple[Any, ...]] = []
+            to_update: list[tuple[Any, ...]] = []
+
             for it in items:
                 url = it["url"]
                 depth = int(it.get("depth", 0))
@@ -357,46 +493,55 @@ class SiteUrlStore:
                 phase = str(it.get("phase", "detail"))
                 parent_url = str(it.get("parent_url", ""))
                 anchor_text = str(it.get("anchor_text", ""))
+                url_pattern = str(it.get("url_pattern", ""))
 
-                existing = cur.execute(
-                    "SELECT status, phase, priority, depth FROM crawl_queue WHERE url = ?;",
-                    (url,),
-                ).fetchone()
+                existing = existing_map.get(url)
                 if existing is None:
-                    cur.execute(
-                        """
-                        INSERT INTO crawl_queue (url, depth, priority, phase, parent_url, anchor_text, status, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?);
-                        """,
-                        (url, depth, priority, phase, parent_url, anchor_text, now),
-                    )
+                    to_insert.append((url, depth, priority, phase, parent_url, anchor_text, url_pattern, now))
+                    existing_map[url] = ("pending", phase, priority, depth, url_pattern)
                     added += 1
                 elif existing[0] == "pending":
-                    # Promote detail -> structure or lower priority/depth if found closer to nav
                     new_phase = "structure" if (existing[1] == "structure" or phase == "structure") else phase
-                    new_prio = min(int(existing[2]), priority)
-                    new_depth = min(int(existing[3]), depth)
-                    if (new_phase, new_prio, new_depth) != (existing[1], existing[2], existing[3]):
-                        cur.execute(
-                            """
-                            UPDATE crawl_queue
-                            SET phase = ?, priority = ?, depth = ?, updated_at = ?
-                            WHERE url = ? AND status = 'pending';
-                            """,
-                            (new_phase, new_prio, new_depth, now, url),
-                        )
+                    new_prio = min(existing[2], priority)
+                    new_depth = min(existing[3], depth)
+                    new_pat = existing[4] or url_pattern
+                    if (new_phase, new_prio, new_depth, new_pat) != (existing[1], existing[2], existing[3], existing[4]):
+                        to_update.append((new_phase, new_prio, new_depth, new_pat, now, url))
+                        existing_map[url] = ("pending", new_phase, new_prio, new_depth, new_pat)
+
+            if to_insert:
+                cur.executemany(
+                    """
+                    INSERT OR IGNORE INTO crawl_queue
+                        (url, depth, priority, phase, parent_url, anchor_text, url_pattern, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?);
+                    """,
+                    to_insert,
+                )
+            if to_update:
+                cur.executemany(
+                    """
+                    UPDATE crawl_queue
+                    SET phase = ?, priority = ?, depth = ?, url_pattern = ?, updated_at = ?
+                    WHERE url = ? AND status = 'pending';
+                    """,
+                    to_update,
+                )
             self._conn.commit()
+            self._mark_dirty()
             return added
 
     def pop_next_batch(self, phase: str | None, batch_size: int = 1) -> list[dict[str, Any]]:
         """Atomically claim next pending URL(s) from the persistent queue."""
         now = utc_now_iso()
+        has_pat = "url_pattern" in self._queue_columns
+        pat_col = "url_pattern" if has_pat else "''"
         with self._lock:
             cur = self._conn.cursor()
             if phase:
                 rows = cur.execute(
-                    """
-                    SELECT url, depth, priority, phase, parent_url, anchor_text
+                    f"""
+                    SELECT url, depth, priority, phase, parent_url, anchor_text, {pat_col}
                     FROM crawl_queue
                     WHERE status = 'pending' AND phase = ?
                     ORDER BY priority ASC, depth ASC, rowid ASC
@@ -406,8 +551,8 @@ class SiteUrlStore:
                 ).fetchall()
             else:
                 rows = cur.execute(
-                    """
-                    SELECT url, depth, priority, phase, parent_url, anchor_text
+                    f"""
+                    SELECT url, depth, priority, phase, parent_url, anchor_text, {pat_col}
                     FROM crawl_queue
                     WHERE status = 'pending'
                     ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
@@ -425,6 +570,7 @@ class SiteUrlStore:
                 [now] + urls,
             )
             self._conn.commit()
+            self._mark_dirty()
             return [
                 {
                     "url": r[0],
@@ -433,6 +579,7 @@ class SiteUrlStore:
                     "phase": r[3],
                     "parent_url": r[4],
                     "anchor_text": r[5],
+                    "url_pattern": str(r[6] or ""),
                 }
                 for r in rows
             ]
@@ -444,32 +591,49 @@ class SiteUrlStore:
                 (status, utc_now_iso(), url),
             )
             self._conn.commit()
+            self._mark_dirty()
 
     def get_stats(self) -> dict[str, Any]:
-        """Compute live crawl counters for SSE progress updates."""
+        """Compute live crawl counters using compact SQL aggregations with write-invalidated caching."""
         with self._lock:
+            if not self._stats_dirty and self._stats_cache is not None:
+                return {
+                    **self._stats_cache,
+                    "by_page_type": dict(self._stats_cache["by_page_type"]),
+                    "by_host": dict(self._stats_cache["by_host"]),
+                }
             cur = self._conn.cursor()
-            total_urls = int(cur.execute("SELECT COUNT(*) FROM urls;").fetchone()[0])
-            crawled_ok = int(cur.execute("SELECT COUNT(*) FROM urls WHERE is_crawled = 1;").fetchone()[0])
-            failed_pages = int(cur.execute("SELECT COUNT(*) FROM urls WHERE is_crawled = -1;").fetchone()[0])
-            structure_urls = int(
-                cur.execute("SELECT COUNT(*) FROM urls WHERE phase = 'structure';").fetchone()[0]
-            )
-            sitemap_urls = int(
-                cur.execute("SELECT COUNT(*) FROM urls WHERE sources LIKE '%sitemap%';").fetchone()[0]
-            )
+            url_row = cur.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN is_crawled = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_crawled = -1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN phase = 'structure' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN instr(sources, 'sitemap') > 0 THEN 1 ELSE 0 END), 0)
+                FROM urls;
+                """
+            ).fetchone()
+            total_urls = int(url_row[0] or 0)
+            crawled_ok = int(url_row[1] or 0)
+            failed_pages = int(url_row[2] or 0)
+            structure_urls = int(url_row[3] or 0)
+            sitemap_urls = int(url_row[4] or 0)
             detail_urls = max(0, total_urls - structure_urls)
 
-            pending_structure = int(
-                cur.execute(
-                    "SELECT COUNT(*) FROM crawl_queue WHERE status = 'pending' AND phase = 'structure';"
-                ).fetchone()[0]
-            )
-            pending_detail = int(
-                cur.execute(
-                    "SELECT COUNT(*) FROM crawl_queue WHERE status = 'pending' AND phase != 'structure';"
-                ).fetchone()[0]
-            )
+            q_row = cur.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'pending' AND phase = 'structure' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'pending' AND phase != 'structure' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'skipped_pattern_limit' THEN 1 ELSE 0 END), 0)
+                FROM crawl_queue;
+                """
+            ).fetchone()
+            pending_structure = int(q_row[0] or 0)
+            pending_detail = int(q_row[1] or 0)
+            skipped_pattern_limit = int(q_row[2] or 0)
+
             l1_count = int(
                 cur.execute("SELECT COUNT(DISTINCT l1) FROM urls WHERE l1 != '';").fetchone()[0]
             )
@@ -496,68 +660,104 @@ class SiteUrlStore:
                 ).fetchall()
             }
 
-        return {
-            "discovered_urls": total_urls,
-            "crawled_pages": crawled_ok,
-            "failed_pages": failed_pages,
-            "structure_urls": structure_urls,
-            "detail_urls": detail_urls,
-            "sitemap_urls": sitemap_urls,
-            "pending_structure": pending_structure,
-            "pending_detail": pending_detail,
-            "l1_count": l1_count,
-            "l2_count": l2_count,
-            "l3_count": l3_count,
-            "host_count": len(by_host),
-            "by_page_type": by_type,
-            "by_host": by_host,
-        }
+            result = {
+                "discovered_urls": total_urls,
+                "crawled_pages": crawled_ok,
+                "failed_pages": failed_pages,
+                "structure_urls": structure_urls,
+                "detail_urls": detail_urls,
+                "sitemap_urls": sitemap_urls,
+                "pending_structure": pending_structure,
+                "pending_detail": pending_detail,
+                "skipped_by_pattern_limit": skipped_pattern_limit,
+                "l1_count": l1_count,
+                "l2_count": l2_count,
+                "l3_count": l3_count,
+                "host_count": len(by_host),
+                "by_page_type": by_type,
+                "by_host": by_host,
+            }
+            self._stats_cache = result
+            self._stats_dirty = False
+            return {
+                **result,
+                "by_page_type": dict(by_type),
+                "by_host": dict(by_host),
+            }
 
     def get_structure_tree(self, max_l1: int = 80, max_l2: int = 40, max_l3: int = 30) -> dict[str, Any]:
-        """Build hierarchical L1 -> L2 -> L3 site structure tree with counts & templates."""
+        """Build hierarchical L1 -> L2 -> L3 tree using SQL-side GROUP BY instead of loading all rows."""
         with self._lock:
-            rows = self._conn.execute(
+            cur = self._conn.cursor()
+            agg_rows = cur.execute(
                 """
-                SELECT url, host, phase, page_type, l1, l2, l3, url_pattern, title, is_crawled
+                SELECT
+                    CASE WHEN l1 = '' THEN '首页' ELSE l1 END AS l1_key,
+                    l2,
+                    l3,
+                    COUNT(*) AS total_cnt,
+                    SUM(CASE WHEN phase = 'structure' THEN 1 ELSE 0 END) AS struct_cnt,
+                    SUM(CASE WHEN is_crawled = 1 THEN 1 ELSE 0 END) AS crawled_cnt,
+                    MIN(host) AS sample_host,
+                    MIN(CASE WHEN phase = 'structure' THEN url ELSE NULL END) AS struct_url,
+                    MIN(url) AS any_url,
+                    MIN(CASE WHEN phase = 'structure' AND title != '' THEN title ELSE NULL END) AS struct_title
                 FROM urls
-                ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END, depth ASC, url ASC;
+                GROUP BY l1_key, l2, l3;
                 """
             ).fetchall()
 
-        total = len(rows)
+            pattern_rows = cur.execute(
+                """
+                SELECT
+                    CASE WHEN l1 = '' THEN '首页' ELSE l1 END AS l1_key,
+                    l2,
+                    l3,
+                    url_pattern
+                FROM urls
+                WHERE url_pattern != ''
+                GROUP BY l1_key, l2, l3, url_pattern;
+                """
+            ).fetchall()
+
+        total = 0
         l1_map: dict[str, dict[str, Any]] = {}
 
-        for url, host, phase, page_type, l1, l2, l3, pattern, title, is_crawled in rows:
-            l1_key = l1 or "首页"
-            is_struct = phase == "structure"
+        for l1_key, l2, l3, cnt, struct_cnt, crawled_cnt, host, struct_url, any_url, struct_title in agg_rows:
+            cnt = int(cnt or 0)
+            struct_cnt = int(struct_cnt or 0)
+            detail_cnt = max(0, cnt - struct_cnt)
+            crawled_cnt = int(crawled_cnt or 0)
+            sample_url = struct_url or any_url or ""
+            title = struct_title or ""
+            total += cnt
 
             node1 = l1_map.get(l1_key)
             if node1 is None:
                 node1 = {
                     "name": l1_key,
-                    "host": host,
+                    "host": host or "",
                     "total": 0,
                     "structure_count": 0,
                     "detail_count": 0,
                     "crawled_count": 0,
-                    "sample_url": url,
-                    "title": title if is_struct else "",
+                    "sample_url": sample_url,
+                    "has_struct_url": bool(struct_url),
+                    "title": title,
                     "patterns": set(),
                     "children": {},
                 }
                 l1_map[l1_key] = node1
 
-            node1["total"] += 1
-            if is_struct:
-                node1["structure_count"] += 1
-                if not node1["title"] and title:
-                    node1["title"] = title
-            else:
-                node1["detail_count"] += 1
-            if is_crawled == 1:
-                node1["crawled_count"] += 1
-            if pattern:
-                node1["patterns"].add(pattern)
+            node1["total"] += cnt
+            node1["structure_count"] += struct_cnt
+            node1["detail_count"] += detail_cnt
+            node1["crawled_count"] += crawled_cnt
+            if struct_url and not node1["has_struct_url"]:
+                node1["sample_url"] = struct_url
+                node1["has_struct_url"] = True
+            if not node1["title"] and title:
+                node1["title"] = title
 
             if l2:
                 node2 = node1["children"].get(l2)
@@ -567,21 +767,21 @@ class SiteUrlStore:
                         "total": 0,
                         "structure_count": 0,
                         "detail_count": 0,
-                        "sample_url": url,
-                        "title": title if is_struct else "",
+                        "sample_url": sample_url,
+                        "has_struct_url": bool(struct_url),
+                        "title": title,
                         "patterns": set(),
                         "children": {},
                     }
                     node1["children"][l2] = node2
-                node2["total"] += 1
-                if is_struct:
-                    node2["structure_count"] += 1
-                    if not node2["title"] and title:
-                        node2["title"] = title
-                else:
-                    node2["detail_count"] += 1
-                if pattern:
-                    node2["patterns"].add(pattern)
+                node2["total"] += cnt
+                node2["structure_count"] += struct_cnt
+                node2["detail_count"] += detail_cnt
+                if struct_url and not node2["has_struct_url"]:
+                    node2["sample_url"] = struct_url
+                    node2["has_struct_url"] = True
+                if not node2["title"] and title:
+                    node2["title"] = title
 
                 if l3:
                     node3 = node2["children"].get(l3)
@@ -591,18 +791,29 @@ class SiteUrlStore:
                             "total": 0,
                             "structure_count": 0,
                             "detail_count": 0,
-                            "sample_url": url,
-                            "title": title if is_struct else "",
+                            "sample_url": sample_url,
+                            "title": title,
                             "patterns": set(),
                         }
                         node2["children"][l3] = node3
-                    node3["total"] += 1
-                    if is_struct:
-                        node3["structure_count"] += 1
-                    else:
-                        node3["detail_count"] += 1
-                    if pattern:
-                        node3["patterns"].add(pattern)
+                    node3["total"] += cnt
+                    node3["structure_count"] += struct_cnt
+                    node3["detail_count"] += detail_cnt
+
+        for l1_key, l2, l3, pat in pattern_rows:
+            node1 = l1_map.get(l1_key)
+            if node1 is None:
+                continue
+            if len(node1["patterns"]) < 12:
+                node1["patterns"].add(pat)
+            if l2 and l2 in node1["children"]:
+                node2 = node1["children"][l2]
+                if len(node2["patterns"]) < 10:
+                    node2["patterns"].add(pat)
+                if l3 and l3 in node2["children"]:
+                    node3 = node2["children"][l3]
+                    if len(node3["patterns"]) < 8:
+                        node3["patterns"].add(pat)
 
         def _pct(part: int) -> float:
             return round((part / total) * 100.0, 2) if total > 0 else 0.0
@@ -674,8 +885,10 @@ class SiteUrlStore:
         page_type: str = "",
         l1: str = "",
         l2: str = "",
+        l3: str = "",
         host: str = "",
         only_crawled: bool = False,
+        crawl_state: str = "",
     ) -> dict[str, Any]:
         """Paginated and filterable query for the live bottom results table."""
         page = max(1, page)
@@ -685,8 +898,8 @@ class SiteUrlStore:
 
         if search.strip():
             like = f"%{search.strip()}%"
-            clauses.append("(url LIKE ? OR title LIKE ? OR url_pattern LIKE ?)")
-            params.extend([like, like, like])
+            clauses.append("(url LIKE ? OR title LIKE ? OR url_pattern LIKE ? OR error_msg LIKE ?)")
+            params.extend([like, like, like, like])
         if phase.strip():
             clauses.append("phase = ?")
             params.append(phase.strip())
@@ -699,14 +912,23 @@ class SiteUrlStore:
         if l2.strip():
             clauses.append("l2 = ?")
             params.append(l2.strip())
+        if l3.strip():
+            clauses.append("l3 = ?")
+            params.append(l3.strip())
         if host.strip():
             clauses.append("host = ?")
             params.append(host.strip())
-        if only_crawled:
+        state_val = crawl_state.strip().lower()
+        if only_crawled or state_val == "crawled":
             clauses.append("is_crawled = 1")
+        elif state_val == "failed":
+            clauses.append("(is_crawled = -1 OR http_status >= 400)")
+        elif state_val == "pending":
+            clauses.append("is_crawled = 0")
 
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         offset = (page - 1) * page_size
+        canon_col = "canonical_url" if "canonical_url" in self._url_columns else "''"
 
         with self._lock:
             cur = self._conn.cursor()
@@ -715,7 +937,7 @@ class SiteUrlStore:
                 f"""
                 SELECT url, host, path, depth, phase, page_type,
                        l1, l2, l3, url_pattern, title, anchor_text,
-                       parent_url, http_status, outlinks_count, sources,
+                       parent_url, {canon_col}, http_status, outlinks_count, sources,
                        is_crawled, error_msg, first_seen_at, crawled_at
                 FROM urls{where_sql}
                 ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
@@ -740,13 +962,14 @@ class SiteUrlStore:
                 "title": r[10] or r[11],
                 "anchor_text": r[11],
                 "parent_url": r[12],
-                "http_status": r[13],
-                "outlinks_count": r[14],
-                "sources": r[15],
-                "is_crawled": r[16],
-                "error_msg": r[17],
-                "first_seen_at": r[18],
-                "crawled_at": r[19],
+                "canonical_url": r[13],
+                "http_status": r[14],
+                "outlinks_count": r[15],
+                "sources": r[16],
+                "is_crawled": r[17],
+                "error_msg": r[18],
+                "first_seen_at": r[19],
+                "crawled_at": r[20],
             }
             for r in rows
         ]
@@ -759,13 +982,14 @@ class SiteUrlStore:
 
     def fetch_all_rows(self, host_filter: str | None = None) -> list[dict[str, Any]]:
         """Read all stored URLs (optionally filtered to a single host) for export."""
+        canon_col = "canonical_url" if "canonical_url" in self._url_columns else "''"
         with self._lock:
             if host_filter:
                 rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT url, host, path, depth, phase, page_type,
                            l1, l2, l3, url_pattern, title, anchor_text,
-                           parent_url, http_status, content_type, outlinks_count,
+                           parent_url, {canon_col}, http_status, content_type, outlinks_count,
                            lastmod, sources, extra_json, is_crawled, error_msg,
                            first_seen_at, crawled_at
                     FROM urls
@@ -777,10 +1001,10 @@ class SiteUrlStore:
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT url, host, path, depth, phase, page_type,
                            l1, l2, l3, url_pattern, title, anchor_text,
-                           parent_url, http_status, content_type, outlinks_count,
+                           parent_url, {canon_col}, http_status, content_type, outlinks_count,
                            lastmod, sources, extra_json, is_crawled, error_msg,
                            first_seen_at, crawled_at
                     FROM urls
@@ -792,7 +1016,7 @@ class SiteUrlStore:
         keys = [
             "url", "host", "path", "depth", "phase", "page_type",
             "l1", "l2", "l3", "url_pattern", "title", "anchor_text",
-            "parent_url", "http_status", "content_type", "outlinks_count",
+            "parent_url", "canonical_url", "http_status", "content_type", "outlinks_count",
             "lastmod", "sources", "extra_json", "is_crawled", "error_msg",
             "first_seen_at", "crawled_at",
         ]
@@ -807,4 +1031,7 @@ class SiteUrlStore:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()

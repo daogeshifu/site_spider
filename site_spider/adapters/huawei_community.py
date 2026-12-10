@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from ..http_client import CrawlStoppedError, ResilientHttpClient
 from ..scope import ScopePolicy
 from ..storage import SiteUrlStore
+from .base import BaseSiteAdapter, register_adapter
 
 SGW_API_BASE_DEFAULT = "https://sgw-sg.c.huawei.com/forward/club/forum/"
 SGW_APP_ID_DEFAULT = "5881CD5912A8D0AA39AEC96F2EC2388A"
@@ -36,10 +37,12 @@ def _ms_to_iso(raw_ms: Any) -> str:
         return ""
 
 
-class HuaweiCommunityAdapter:
+@register_adapter
+class HuaweiCommunityAdapter(BaseSiteAdapter):
     """Detects Huawei Consumer Community URLs and enriches structure + detail URLs via SGW API."""
 
     name = "huawei_community"
+    display_name = "华为消费者社区"
 
     def __init__(self, site: str, policy: ScopePolicy, client: ResilientHttpClient) -> None:
         self.site = site.strip("/")
@@ -57,7 +60,7 @@ class HuaweiCommunityAdapter:
     def match(cls, policy: ScopePolicy, client: ResilientHttpClient) -> "HuaweiCommunityAdapter | None":
         if policy.entry_host != "consumer.huawei.com":
             return None
-        parts = urlsplit(policy.entry_url)
+        parts = urlsplit(policy.seed_urls[0] if policy.scope == "subpath" else policy.entry_url)
         m = HUAWEI_COMMUNITY_RE.match(parts.path or "")
         if not m:
             return None

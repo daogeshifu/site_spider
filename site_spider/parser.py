@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -11,7 +10,12 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
+
+from .runtime.network import bounded_decompress
+from .runtime.robots import RobotsRules
+
+SITEMAP_MAX_BYTES = 32 * 1024 * 1024
+SPA_MOUNT_IDS = {"app", "root", "__next", "__nuxt", "gatsby-focus-wrapper", "svelte"}
 
 NAV_TAGS = {"nav", "header", "menu"}
 FOOTER_TAGS = {"footer"}
@@ -55,6 +59,8 @@ class ParsedPage:
     base_href: str = ""
     links: list[ExtractedLink] = field(default_factory=list)
     has_javascript: bool = False
+    script_count: int = 0
+    has_spa_shell: bool = False
 
     @property
     def best_title(self) -> str:
@@ -130,6 +136,8 @@ class _StructureHTMLParser(HTMLParser):
         self.base_href: str = ""
         self.links: list[ExtractedLink] = []
         self.has_javascript = False
+        self.script_count = 0
+        self.has_spa_shell = False
 
         self._in_title = False
         self._in_h1 = False
@@ -163,8 +171,13 @@ class _StructureHTMLParser(HTMLParser):
             kind = attr_map.get("type", "").lower().split(";")[0].strip()
             if not kind or kind == "module" or "javascript" in kind or "ecmascript" in kind:
                 self.has_javascript = True
+                self.script_count += 1
         elif "onclick" in attr_map or attr_map.get("href", "").lower().startswith("javascript:"):
             self.has_javascript = True
+
+        el_id = attr_map.get("id", "").strip().lower()
+        if el_id in SPA_MOUNT_IDS or "data-reactroot" in attr_map or "ng-app" in attr_map or "data-v-app" in attr_map:
+            self.has_spa_shell = True
 
         if t == "base" and not self.base_href:
             href = attr_map.get("href", "").strip()
@@ -284,38 +297,31 @@ def parse_html_page(html: str, page_url: str, *, discover_components: bool = Fal
         base_href=base_href,
         links=parser.links + parser.component_links,
         has_javascript=parser.has_javascript,
+        script_count=parser.script_count,
+        has_spa_shell=parser.has_spa_shell,
     )
 
 
-def parse_robots_txt(robots_text: str, robots_url: str) -> tuple[RobotFileParser, list[str]]:
-    """Parse robots.txt Disallow rules and extract all declared Sitemap URLs."""
-    rp = RobotFileParser()
-    rp.set_url(robots_url)
-    lines = robots_text.splitlines()
-    rp.parse(lines)
-
-    sitemaps: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
-        stripped = line.strip()
-        if stripped.lower().startswith("sitemap:"):
-            sm_url = stripped.split(":", 1)[1].strip()
-            if sm_url:
-                resolved = urljoin(robots_url, sm_url)
-                if resolved not in seen:
-                    seen.add(resolved)
-                    sitemaps.append(resolved)
-    return rp, sitemaps
+def parse_robots_txt(robots_text: str, robots_url: str) -> tuple[RobotsRules, list[str]]:
+    """Parse robots.txt using shared RFC 9309 rules and extract declared Sitemap URLs."""
+    rules = RobotsRules(robots_text, robots_url)
+    return rules, list(rules.sitemaps)
 
 
 def parse_sitemap_bytes(raw_bytes: bytes, source_url: str = "") -> dict[str, Any]:
-    """Parse XML (or .xml.gz) sitemap into either sub_sitemaps or url entries."""
+    """Parse XML (or .xml.gz) sitemap into either sub_sitemaps or url entries with bounded decompression."""
     payload = raw_bytes
     if source_url.lower().endswith(".gz") or payload[:2] == b"\x1f\x8b":
         try:
-            payload = gzip.decompress(payload)
+            payload, truncated = bounded_decompress(payload, "gzip", SITEMAP_MAX_BYTES)
+            if truncated:
+                raise ValueError(f"Sitemap 解压后超过大小限制 ({SITEMAP_MAX_BYTES} bytes)")
+        except ValueError:
+            raise
         except Exception:
             pass
+    elif len(payload) > SITEMAP_MAX_BYTES:
+        raise ValueError(f"Sitemap 体积超过限制 ({SITEMAP_MAX_BYTES} bytes)")
 
     # Strip UTF-8 BOM or leading whitespace before XML declaration
     payload = payload.lstrip(b"\xef\xbb\xbf \t\r\n")

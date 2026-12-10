@@ -195,6 +195,8 @@
 .source-tools { justify-content: flex-end; gap: 8px; padding: 6px 8px 0; font-size: 12px; }
 .copy { border: 1px solid #557967; border-radius: 4px; background: transparent; color: inherit; padding: 2px 7px; }
 .source-block pre { padding: 9px 12px 12px; margin: 0; max-height: 320px; overflow: auto; font: 12px/1.6 var(--mono); }
+.screenshot-wrap { padding: 8px 0 4px; }
+.screenshot-wrap img { display: block; max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
 .clipboard-field { position: fixed; left: -9999px; }
 .stage-supplement { margin-top: 12px; }
 .empty-content { padding: 14px 0; }

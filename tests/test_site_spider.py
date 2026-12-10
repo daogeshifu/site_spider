@@ -298,9 +298,24 @@ class TestIndependentTaskOutput(unittest.TestCase):
             archive = Path(tmpdir) / "consumer.huawei.com"
             Path(other.output_dir).rename(archive)
             self.assertEqual(manager.get_domain_overview(archive.name)["summary"]["entry_url"], community)
+            # Simulate an old host-wide database containing an unrelated page AND queue item.
+            from site_spider.storage import SiteUrlStore
+            legacy = SiteUrlStore(archive / "site_urls.db")
+            try:
+                legacy.upsert_urls([{"url": offer, "host": "consumer.huawei.com", "path": "/de/offer/"}])
+                legacy.enqueue_many([{"url": offer, "phase": "structure", "depth": 0, "priority": 0}])
+            finally:
+                legacy.close()
             separate = crawl(community, cache_mode="supplement")
-            self.assertEqual(separate.cached_before_urls, 0)
-            self.assertEqual(crawl(community, cache_mode="supplement", cache_dir=archive.name).output_dir, str(archive.resolve()))
+            self.assertEqual(separate.cached_before_urls, 1)
+            self.assertEqual(crawl(community, cache_mode="supplement", cache_dir=archive.name).output_dir, separate.output_dir)
+            self.assertEqual(crawl(community, cache_mode="clear", cache_dir=archive.name).output_dir, separate.output_dir)
+            self.assertEqual(manager.get_domain_overview(archive.name)["stats"]["discovered_urls"], 2)
+            mx = crawl(host + "/mx/community/", cache_mode="supplement")
+            self.assertEqual(mx.cached_before_urls, 0)
+            self.assertEqual(mx.domain_dir_name, "consumer.huawei.com-mx-community")
+            self.assertEqual(separate.domain_dir_name, "consumer.huawei.com-de-community")
+            self.assertEqual(first.domain_dir_name, "consumer.huawei.com-de-offer")
 
 
 class TestEndToEndServerAndPauseResume(unittest.TestCase):

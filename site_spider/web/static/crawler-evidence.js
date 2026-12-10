@@ -251,6 +251,20 @@ function contentEvidence(panel, result, render) {
   }
   const label = render ? '渲染后 HTML' : result.is_html ? '原始 HTML' : '响应文本';
   body.append(textRecord(label, source, partial ? '已截断' : render || result.is_html ? '查看源码' : '查看文本'));
+  if (render && result.screenshot_data_url) {
+    const shot = disclosure('渲染首屏截图', '预览');
+    shot.addEventListener('toggle', () => {
+      if (!shot.open || shot.childElementCount > 1) return;
+      const wrap = node('div', null, 'screenshot-wrap');
+      const img = document.createElement('img');
+      img.src = result.screenshot_data_url;
+      img.alt = 'Chromium 渲染首屏截图';
+      img.loading = 'lazy';
+      wrap.append(img);
+      shot.append(wrap);
+    });
+    body.append(shot);
+  }
 }
 
 function relatedEvidence(panel, result, observed) {

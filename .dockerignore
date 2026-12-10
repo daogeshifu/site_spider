@@ -1,5 +1,6 @@
 # 版本控制与系统文件
 .git
+.github
 .gitignore
 .DS_Store
 
@@ -24,7 +25,10 @@ logs/
 
 # 非运行时文件
 tests/
+legacy/
 README.md
+pyproject.toml
+deploy.sh
 desploy.sh
 Dockerfile
 docker-compose.yml

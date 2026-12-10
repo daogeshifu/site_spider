@@ -37,8 +37,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("  Site Spider · 通用站点 URL 结构爬虫 Web 服务已启动")
     print("=" * 60)
     print(f"  访问地址  : {url}")
+    print(f"  健康检查  : {url}healthz")
     print(f"  配置文件  : {cfg.env_file}")
     print(f"  输出目录  : {cfg.output_dir}/<任务目录>/")
+    print(f"  访问鉴权  : {'已启用 (APP_AUTH_TOKEN)' if cfg.app_auth_token else '未启用（本地模式）'}")
+    print(f"  内网防护  : {'允许访问内网' if cfg.effective_allow_private_network else '已拦截内网/私网地址'}")
     print("  按 Ctrl+C 停止服务")
     print("=" * 60, flush=True)
 
@@ -46,7 +49,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     def _handle_sigterm(signum: int, _frame: object) -> None:
-        print(f"\n收到信号 {signum}，正在优雅关闭服务...", flush=True)
+        print(f"\n收到信号 {signum}，正在优雅关闭服务并保存活跃任务...", flush=True)
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -54,22 +57,42 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n正在关闭服务...", flush=True)
+        print("\n正在关闭服务并保存活跃任务...", flush=True)
     finally:
         server.server_close()
+        server.manager.shutdown(timeout=10.0)
     return 0
 
 
 def _cmd_crawl(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.env) if args.env else None)
+    if args.output_dir:
+        cfg.output_dir = Path(args.output_dir).resolve()
+    if args.no_verify_ssl:
+        cfg.verify_ssl = False
+    if args.proxy:
+        cfg.http_proxy = args.proxy
+        cfg.https_proxy = args.proxy
+
+    crawl_mode = args.mode or cfg.default_crawl_mode
+    if crawl_mode == "two_phase":
+        detail_per_pattern = (
+            args.detail_per_pattern
+            if args.detail_per_pattern is not None
+            else cfg.default_detail_per_pattern
+        )
+    else:
+        detail_per_pattern = 0
+
     req = CrawlRequest(
         url=args.url,
         scope=args.scope or cfg.default_scope,
         custom_subpath=args.subpath or "",
-        crawl_mode=args.mode or cfg.default_crawl_mode,
+        crawl_mode=crawl_mode,
         structure_max_depth=args.structure_depth if args.structure_depth is not None else cfg.structure_max_depth,
         max_depth=args.max_depth if args.max_depth is not None else cfg.default_max_depth,
         max_pages=args.max_pages if args.max_pages is not None else cfg.default_max_pages,
+        detail_per_pattern=max(0, detail_per_pattern),
         workers=args.workers if args.workers is not None else cfg.default_workers,
         delay=args.delay if args.delay is not None else cfg.default_delay,
         timeout=args.timeout if args.timeout is not None else cfg.default_timeout,
@@ -77,10 +100,11 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         use_sitemap=not args.no_sitemap if args.no_sitemap else cfg.use_sitemap,
         respect_robots=args.respect_robots or cfg.respect_robots,
         discover_js_links=cfg.discover_js_links if args.js_links is None else args.js_links,
+        js_render_mode=args.js_render_mode or cfg.js_render_mode,
         ignore_query_params=args.ignore_query or cfg.ignore_query_params,
         enable_site_adapters=not args.no_adapters if args.no_adapters else cfg.enable_site_adapters,
         split_subdomain_output=cfg.split_subdomain_output,
-        export_xlsx=cfg.export_xlsx,
+        export_xlsx=(not args.no_xlsx) and cfg.export_xlsx,
         cache_mode="clear" if args.reset else args.cache_mode,
         cache_dir=args.cache_dir,
         reset_progress=args.reset or (args.cache_mode == "clear"),
@@ -104,6 +128,8 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
     print(f"  输出目录   : {snap.output_dir}")
     print(f"  总 URL 数  : {snap.discovered_urls} (主结构 {snap.structure_urls} / 详细 {snap.detail_urls})")
     print(f"  已抓取页数 : {snap.crawled_pages} (失败 {snap.failed_pages})")
+    if snap.detail_per_pattern > 0:
+        print(f"  详情抽样   : 每模板上限 {snap.detail_per_pattern} 条 (跳过冗余 {snap.skipped_by_pattern_limit} 条)")
     print(f"  栏目层级   : L1={snap.l1_count}, L2={snap.l2_count}, L3={snap.l3_count}")
     print(f"  总耗时     : {snap.elapsed_seconds}s")
     return 0
@@ -138,16 +164,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_crawl.add_argument("--structure-depth", type=int, default=None, help="阶段一主结构最大深度")
     p_crawl.add_argument("--max-depth", type=int, default=None, help="阶段二最大抓取深度")
     p_crawl.add_argument("--max-pages", type=int, default=None, help="最大抓取页面数 (0=不限)")
+    p_crawl.add_argument(
+        "--detail-per-pattern",
+        type=int,
+        default=None,
+        help="two_phase 模式下每种泛化 URL 模板最多抓取的详情页数 (默认 10, 0=不限)",
+    )
     p_crawl.add_argument("--workers", type=int, default=None, help="并发线程数")
     p_crawl.add_argument("--delay", type=float, default=None, help="请求延时（秒）")
     p_crawl.add_argument("--timeout", type=int, default=None, help="请求超时（秒）")
     p_crawl.add_argument("--retries", type=int, default=None, help="失败重试次数")
     p_crawl.add_argument("--no-sitemap", action="store_true", help="禁用自动 Sitemap 解析")
-    p_crawl.add_argument("--js-links", action=argparse.BooleanOptionalAction, default=None,
-                         help="渲染 JavaScript 并发现异步链接和分类卡片的跳转地址")
+    p_crawl.add_argument(
+        "--js-links",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="渲染 JavaScript 并发现异步链接和分类卡片的跳转地址",
+    )
+    p_crawl.add_argument(
+        "--js-render-mode",
+        choices=["auto", "structure_only", "all", "off"],
+        default=None,
+        help="JS 渲染触发策略: auto(主结构+动态页) | structure_only(仅主结构) | all(全部含脚本页) | off",
+    )
     p_crawl.add_argument("--respect-robots", action="store_true", help="严格遵守 robots.txt")
     p_crawl.add_argument("--ignore-query", action="store_true", help="忽略 URL 查询参数")
     p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")
+    p_crawl.add_argument("--no-xlsx", action="store_true", help="跳过 Excel 报表生成")
+    p_crawl.add_argument("--output-dir", default=None, help="覆盖输出根目录")
+    p_crawl.add_argument("--proxy", default=None, help="覆盖 HTTP/HTTPS 代理地址")
+    p_crawl.add_argument("--no-verify-ssl", action="store_true", help="跳过 SSL 证书校验")
     p_crawl.add_argument(
         "--cache-mode",
         choices=["new", "supplement", "clear"],

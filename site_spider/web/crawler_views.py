@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from html import escape
 from pathlib import Path
 from string import Template
@@ -15,8 +16,13 @@ GROUP_LABELS = dict(zip(GROUPS, ("搜索引擎", "国内 AI 引擎", "海外 AI 
 GROUP_ICONS = dict(zip(GROUPS, ("sitemap", "activity", "topology-star-3", "link")))
 
 
+@lru_cache(maxsize=16)
+def _load_template(filename: str) -> Template:
+    return Template((TEMPLATES / filename).read_text(encoding="utf-8"))
+
+
 def _template(filename: str, **fields: str) -> str:
-    return Template((TEMPLATES / filename).read_text(encoding="utf-8")).substitute(fields)
+    return _load_template(filename).substitute(fields)
 
 
 def _icon(name: str) -> str:

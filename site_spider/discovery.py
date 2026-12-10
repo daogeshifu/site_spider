@@ -11,8 +11,8 @@ import time
 from urllib.parse import urlsplit
 
 from .http_client import HttpResponse
+from .runtime import network
 from .scope import extract_registrable_domain
-from .simulation import network
 
 INIT_SCRIPT = Path(__file__).with_suffix(".js")
 

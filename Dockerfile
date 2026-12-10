@@ -3,11 +3,11 @@
 # ==============================================================================
 # 默认包含 openpyxl（Excel 图表报告）与 Playwright Chromium Headless Shell（JS 渲染对比）。
 # 如仅需核心爬虫 + Excel 导出（更小镜像、更快构建），构建时可传入：
-#   INSTALL_PLAYWRIGHT=false ./desploy.sh docker build
+#   INSTALL_PLAYWRIGHT=false ./deploy.sh docker build
 # 国内服务器加速可传入：
 #   PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
 #   PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright \
-#   ./desploy.sh docker start
+#   ./deploy.sh docker start
 # ==============================================================================
 
 ARG PYTHON_IMAGE=python:3.12-slim
@@ -23,6 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    CHROMIUM_NO_SANDBOX=true \
     TZ=Asia/Shanghai
 
 WORKDIR /app
@@ -54,16 +55,21 @@ RUN set -eux; \
         rm -f /tmp/requirements-lite.txt; \
     fi
 
-# 复制应用代码
+# 复制应用代码并切换到非特权用户运行
 COPY run.py ./
 COPY site_spider ./site_spider
 
-RUN mkdir -p /app/output /app/logs
+RUN groupadd --system spider \
+    && useradd --system --gid spider --create-home --home-dir /home/spider spider \
+    && mkdir -p /app/output /app/logs /ms-playwright \
+    && chown -R spider:spider /app /ms-playwright
+
+USER spider
 
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/api/config', timeout=3); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)"
+    CMD python -c "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/healthz', timeout=3); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)"
 
 STOPSIGNAL SIGTERM
 

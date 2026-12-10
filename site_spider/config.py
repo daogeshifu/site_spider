@@ -127,6 +127,9 @@ class AppConfig:
     app_port: int = 8765
     app_debug: bool = False
     auto_open_browser: bool = False
+    app_auth_token: str = ""
+    max_concurrent_tasks: int = 1
+    simulation_max_concurrency: int = 4
 
     # Output
     output_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "output")
@@ -139,6 +142,7 @@ class AppConfig:
     structure_max_depth: int = 2
     default_max_depth: int = 5
     default_max_pages: int = 2000
+    default_detail_per_pattern: int = 10
     default_workers: int = 6
     default_delay: float = 0.2
     default_timeout: int = 20
@@ -153,9 +157,18 @@ class AppConfig:
     http_proxy: str = ""
     https_proxy: str = ""
     verify_ssl: bool = True
+    # Allow crawling private/loopback IPs. None ("auto") allows them only when
+    # the server binds to loopback (127.0.0.1/localhost/::1); non-loopback binds block SSRF by default.
+    allow_private_network: bool | None = None
     # Allow DNS-resolved Fake-IP pools (198.18.0.0/15, etc.) for crawler simulation.
     # None ("auto") enables it only when the server binds to loopback (127.0.0.1/localhost/::1).
     simulation_allow_fake_ip: bool | None = None
+
+    @property
+    def effective_allow_private_network(self) -> bool:
+        if self.allow_private_network is not None:
+            return self.allow_private_network
+        return _is_loopback_host(self.app_host)
 
     @property
     def effective_simulation_allow_fake_ip(self) -> bool:
@@ -171,12 +184,16 @@ class AppConfig:
     exclude_extensions: tuple[str, ...] = DEFAULT_EXCLUDE_EXTENSIONS
     enable_site_adapters: bool = True
     discover_js_links: bool = True
+    js_render_mode: str = "auto"  # auto | structure_only | all | off
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize defaults for the Web UI frontend."""
         return {
             "app_host": self.app_host,
             "app_port": self.app_port,
+            "auth_required": bool(self.app_auth_token),
+            "allow_private_network": self.effective_allow_private_network,
+            "max_concurrent_tasks": self.max_concurrent_tasks,
             "output_dir": str(self.output_dir),
             "split_subdomain_output": self.split_subdomain_output,
             "export_xlsx": self.export_xlsx,
@@ -185,12 +202,14 @@ class AppConfig:
             "structure_max_depth": self.structure_max_depth,
             "default_max_depth": self.default_max_depth,
             "default_max_pages": self.default_max_pages,
+            "default_detail_per_pattern": self.default_detail_per_pattern,
             "default_workers": self.default_workers,
             "default_delay": self.default_delay,
             "default_timeout": self.default_timeout,
             "default_retries": self.default_retries,
             "use_sitemap": self.use_sitemap,
             "discover_js_links": self.discover_js_links,
+            "js_render_mode": self.js_render_mode,
             "respect_robots": self.respect_robots,
             "ignore_query_params": self.ignore_query_params,
             "enable_site_adapters": self.enable_site_adapters,
@@ -224,12 +243,19 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     if default_mode not in ("two_phase", "structure_only", "sitemap_only"):
         default_mode = "two_phase"
 
+    js_render_mode = (get("JS_RENDER_MODE", "auto") or "auto").strip().lower()
+    if js_render_mode not in ("auto", "structure_only", "all", "off"):
+        js_render_mode = "auto"
+
     return AppConfig(
         env_file=target_env,
         app_host=(get("APP_HOST", "127.0.0.1") or "127.0.0.1").strip(),
         app_port=_as_int(get("APP_PORT"), 8765, min_val=1),
         app_debug=_as_bool(get("APP_DEBUG"), False),
         auto_open_browser=_as_bool(get("AUTO_OPEN_BROWSER"), False),
+        app_auth_token=(get("APP_AUTH_TOKEN", "") or "").strip(),
+        max_concurrent_tasks=min(8, _as_int(get("MAX_CONCURRENT_TASKS"), 1, min_val=1)),
+        simulation_max_concurrency=min(16, _as_int(get("SIMULATION_MAX_CONCURRENCY"), 4, min_val=1)),
         output_dir=out_path,
         split_subdomain_output=_as_bool(get("SPLIT_SUBDOMAIN_OUTPUT"), True),
         export_xlsx=_as_bool(get("EXPORT_XLSX"), True),
@@ -238,6 +264,7 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         structure_max_depth=_as_int(get("STRUCTURE_MAX_DEPTH"), 2, min_val=1),
         default_max_depth=_as_int(get("DEFAULT_MAX_DEPTH"), 5, min_val=1),
         default_max_pages=_as_int(get("DEFAULT_MAX_PAGES"), 2000, min_val=0),
+        default_detail_per_pattern=_as_int(get("DEFAULT_DETAIL_PER_PATTERN"), 10, min_val=0),
         default_workers=_as_int(get("DEFAULT_WORKERS"), 6, min_val=1),
         default_delay=_as_float(get("DEFAULT_DELAY"), 0.2, min_val=0.0),
         default_timeout=_as_int(get("DEFAULT_TIMEOUT"), 20, min_val=3),
@@ -247,9 +274,11 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         http_proxy=(get("HTTP_PROXY", "") or "").strip(),
         https_proxy=(get("HTTPS_PROXY", "") or "").strip(),
         verify_ssl=_as_bool(get("VERIFY_SSL"), True),
+        allow_private_network=_as_optional_bool(get("ALLOW_PRIVATE_NETWORK")),
         simulation_allow_fake_ip=_as_optional_bool(get("SIMULATION_ALLOW_FAKE_IP")),
         use_sitemap=_as_bool(get("USE_SITEMAP"), True),
         discover_js_links=_as_bool(get("DISCOVER_JS_LINKS"), True),
+        js_render_mode=js_render_mode,
         respect_robots=_as_bool(get("RESPECT_ROBOTS"), False),
         ignore_query_params=_as_bool(get("IGNORE_QUERY_PARAMS"), False),
         strip_query_params=_as_csv_tuple(get("STRIP_QUERY_PARAMS"), DEFAULT_STRIP_PARAMS),

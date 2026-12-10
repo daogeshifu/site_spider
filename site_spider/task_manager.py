@@ -1,9 +1,10 @@
-"""Task scheduler, SSE event broadcaster, and historical domain output folder inspector."""
+"""Task scheduler, SSE event broadcaster, read-only historical inspector, and graceful shutdown."""
 
 from __future__ import annotations
 
 import json
 import queue
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -13,9 +14,12 @@ from .config import AppConfig
 from .crawler import SiteCrawler
 from .exporter import export_store
 from .models import CrawlRequest
+from .runtime.renderer import close_shared_simulation_session
 from .scope import ScopePolicy
 from .storage import SiteUrlStore
 from .task_output import saved_directory
+
+_ACTIVE_STATUSES = ("running", "pausing", "paused", "stopping")
 
 
 def _collect_domain_files(d_dir: Path) -> list[dict[str, Any]]:
@@ -23,7 +27,6 @@ def _collect_domain_files(d_dir: Path) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    # Any *_summary.xlsx or summary.xlsx sorted newest first
     xlsx_candidates = sorted(
         [p for p in d_dir.iterdir() if p.is_file() and p.name.endswith("summary.xlsx")],
         key=lambda p: p.stat().st_mtime,
@@ -56,6 +59,12 @@ def _collect_task_files(folder: Path) -> list[dict[str, Any]]:
             for item in _collect_domain_files(sub):
                 files.append({**item, "name": f"subdomains/{sub.name}/{item['name']}"})
     return files
+
+
+def _legacy_subpath_folder(name: str, metadata: dict[str, Any]) -> bool:
+    if metadata.get("scope") != "subpath" or not metadata.get("entry_url"):
+        return False
+    return ScopePolicy.from_url(metadata["entry_url"], "subpath").domain_dir_name == name
 
 
 class TaskManager:
@@ -96,16 +105,40 @@ class TaskManager:
             if subs and q in subs:
                 subs.remove(q)
 
+    def _find_live_task_for_dir(self, target_dir: Path) -> SiteCrawler | None:
+        resolved = target_dir.resolve()
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in reversed(tasks):
+            if task.output_dir.resolve() == resolved:
+                return task
+        return None
+
+    def _active_tasks(self) -> list[SiteCrawler]:
+        with self._lock:
+            tasks = list(self._tasks.values())
+        live: list[SiteCrawler] = []
+        for t in tasks:
+            try:
+                if t.snapshot().status in _ACTIVE_STATUSES:
+                    live.append(t)
+            except Exception:
+                pass
+        return live
+
     def start_task(self, req: CrawlRequest) -> dict[str, Any]:
         with self._start_lock:
+            active_list = self._active_tasks()
+            max_conc = max(1, int(self.app_config.max_concurrent_tasks or 1))
+            if len(active_list) >= max_conc:
+                snap = active_list[-1].snapshot()
+                raise RuntimeError(
+                    f"当前已有进行中或暂停的任务 ({snap.domain_dir_name}, 状态: {snap.status})，请先停止该任务后再启动新任务。"
+                )
+
             previous = self.get_task()
-            if previous:
-                snap = previous.snapshot()
-                if snap.status in ("running", "pausing", "paused"):
-                    raise RuntimeError(
-                        f"当前已有进行中或暂停的任务 ({snap.domain_dir_name}, 状态: {snap.status})，请先停止该任务后再启动新任务。"
-                    )
-                previous.wait_finished()
+            if previous and previous not in active_list:
+                previous.wait_finished(timeout=10)
 
             task_id = uuid.uuid4().hex[:10]
             crawler = SiteCrawler(
@@ -114,15 +147,30 @@ class TaskManager:
                 app_config=self.app_config,
                 on_event=lambda et, data: self._broadcast(task_id, et, data),
             )
+            # Prevent two concurrent jobs from writing to the exact same output directory
+            for live in active_list:
+                if live.output_dir.resolve() == crawler.output_dir.resolve():
+                    crawler.close()
+                    raise RuntimeError(f"任务目录 {crawler.output_dir.name} 正在被其他任务使用，请勿重复启动。")
+
+            to_close: list[SiteCrawler] = []
             with self._lock:
-                # Keep recent live IDs available. Older jobs remain accessible from disk.
                 for old_id, old in list(self._tasks.items()):
-                    if old.output_dir == crawler.output_dir or len(self._tasks) >= 8:
-                        old.close()
+                    if old in active_list:
+                        continue
+                    has_subs = bool(self._subscribers.get(old_id))
+                    same_dir = old.output_dir.resolve() == crawler.output_dir.resolve()
+                    if same_dir or (len(self._tasks) >= 8 and not has_subs):
                         del self._tasks[old_id]
+                        to_close.append(old)
                 self._tasks[task_id] = crawler
                 self._active_task_id = task_id
                 crawler.start()
+
+            for old in to_close:
+                old.wait_finished(timeout=5)
+                old.close()
+
             return crawler.snapshot().to_dict()
 
     def get_task(self, task_id: str | None = None) -> SiteCrawler | None:
@@ -137,6 +185,29 @@ class TaskManager:
         if not task:
             return None
         return task.snapshot().to_dict()
+
+    def shutdown(self, timeout: float = 10.0) -> None:
+        """Gracefully stop active crawl jobs, export progress, and release browser/DB resources."""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            try:
+                snap = task.snapshot()
+                if snap.status in _ACTIVE_STATUSES:
+                    task.stop()
+            except Exception:
+                pass
+        deadline = timeout / max(1, len(tasks)) if tasks else 0.0
+        for task in tasks:
+            try:
+                task.wait_finished(timeout=max(1.0, deadline))
+            except Exception:
+                pass
+            try:
+                task.close()
+            except Exception:
+                pass
+        close_shared_simulation_session()
 
     # ---------------- Saved Single-Domain Folders Inspection ----------------
 
@@ -178,12 +249,13 @@ class TaskManager:
                 except Exception:
                     pass
 
+            info["legacy_subpath_folder"] = _legacy_subpath_folder(child.name, info)
             info["files"] = _collect_domain_files(child)
             domains.append(info)
         return domains
 
     def inspect_domain_cache(self, domain: str) -> dict[str, Any]:
-        """Inspect whether a domain folder already has cached crawl data without creating files."""
+        """Inspect whether a domain folder already has cached crawl data without writing to disk."""
         empty: dict[str, Any] = {
             "exists": False,
             "domain": domain,
@@ -208,12 +280,12 @@ class TaskManager:
         if not db_path.is_file():
             return empty
 
-        active = self.get_task()
-        if active and active.output_dir.resolve() == d_dir:
-            stats = active.store.get_stats()
-            meta = active.store.get_all_meta()
+        live = self._find_live_task_for_dir(d_dir)
+        if live is not None:
+            stats = live.store.get_stats()
+            meta = live.store.get_all_meta()
         else:
-            store = SiteUrlStore(db_path)
+            store = SiteUrlStore(db_path, read_only=True)
             try:
                 stats = store.get_stats()
                 meta = store.get_all_meta()
@@ -249,13 +321,15 @@ class TaskManager:
         if not db_path.is_file():
             raise FileNotFoundError(f"未找到缓存数据库: {db_path}")
 
-        active = self.get_task()
-        if active and active.output_dir.resolve() == d_dir:
-            return active.export_snapshot(reason="manual_regenerate")
+        live = self._find_live_task_for_dir(d_dir)
+        if live is not None:
+            return live.export_snapshot(reason="manual_regenerate")
 
-        store = SiteUrlStore(db_path)
+        store = SiteUrlStore(db_path, read_only=True)
         try:
             meta = store.get_all_meta()
+            if _legacy_subpath_folder(domain, meta):
+                raise ValueError("该目录是旧域名归档。请在对应子目录任务中重新生成报告。")
             entry_url = str(meta.get("entry_url") or f"https://{domain}/")
             scope = str(meta.get("scope") or "root")
             res = export_store(
@@ -276,6 +350,28 @@ class TaskManager:
         finally:
             store.close()
 
+    def delete_saved_domain(self, domain: str) -> dict[str, Any]:
+        """Safely delete a saved task folder if no active task is currently using it."""
+        d_dir = saved_directory(self.app_config.output_dir, domain)
+        for live in self._active_tasks():
+            if live.output_dir.resolve() == d_dir.resolve():
+                raise RuntimeError(f"任务目录 {domain} 正在运行或暂停中，请先停止该任务后再删除。")
+
+        to_close: list[SiteCrawler] = []
+        with self._lock:
+            for tid, task in list(self._tasks.items()):
+                if task.output_dir.resolve() == d_dir.resolve():
+                    del self._tasks[tid]
+                    if self._active_task_id == tid:
+                        self._active_task_id = None
+                    to_close.append(task)
+        for task in to_close:
+            task.wait_finished(timeout=5)
+            task.close()
+
+        shutil.rmtree(d_dir)
+        return {"deleted": domain}
+
     def get_domain_overview(self, domain: str) -> dict[str, Any]:
         d_dir = saved_directory(self.app_config.output_dir, domain)
         db_path = d_dir / "site_urls.db"
@@ -293,14 +389,13 @@ class TaskManager:
         tree: dict[str, Any] = {"total_urls": 0, "l1_total_count": 0, "nodes": []}
         meta: dict[str, Any] = {}
         if db_path.exists():
-            # Reuse active crawler store if currently running on this folder
-            active = self.get_task()
-            if active and active.output_dir.resolve() == d_dir.resolve():
-                stats = active.store.get_stats()
-                tree = active.store.get_structure_tree()
-                meta = active.store.get_all_meta()
+            live = self._find_live_task_for_dir(d_dir)
+            if live is not None:
+                stats = live.store.get_stats()
+                tree = live.store.get_structure_tree()
+                meta = live.store.get_all_meta()
             else:
-                store = SiteUrlStore(db_path)
+                store = SiteUrlStore(db_path, read_only=True)
                 try:
                     stats = store.get_stats()
                     tree = store.get_structure_tree()
@@ -312,6 +407,7 @@ class TaskManager:
             "domain": domain,
             "output_dir": str(d_dir),
             "summary": summary_data,
+            "legacy_subpath_folder": _legacy_subpath_folder(domain, meta or summary_data),
             "stats": stats,
             "tree": tree,
             "meta": meta,
@@ -323,10 +419,10 @@ class TaskManager:
         db_path = d_dir / "site_urls.db"
         if not db_path.exists():
             return {"total": 0, "page": 1, "page_size": 50, "items": []}
-        active = self.get_task()
-        if active and active.output_dir.resolve() == d_dir.resolve():
-            return active.store.query_urls(**kwargs)
-        store = SiteUrlStore(db_path)
+        live = self._find_live_task_for_dir(d_dir)
+        if live is not None:
+            return live.store.query_urls(**kwargs)
+        store = SiteUrlStore(db_path, read_only=True)
         try:
             return store.query_urls(**kwargs)
         finally:

@@ -9,20 +9,25 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
-from urllib.robotparser import RobotFileParser
+from urllib.parse import urljoin, urlsplit
 
-from .adapters import HuaweiCommunityAdapter
+from .adapters import BaseSiteAdapter, match_adapter
 from .config import AppConfig
 from .discovery import AssetCache, PageDiscovery
 from .exporter import build_summary_xlsx_name, export_store
 from .http_client import CrawlStoppedError, HttpResponse, ResilientHttpClient
 from .models import CrawlRequest, LogEntry, TaskSnapshot, local_now_hms, utc_now_iso
-from .parser import ExtractedLink, guess_default_sitemaps, parse_html_page, parse_robots_txt, parse_sitemap_bytes
+from .parser import (
+    ExtractedLink,
+    ParsedPage,
+    guess_default_sitemaps,
+    parse_html_page,
+    parse_sitemap_bytes,
+)
+from .runtime import network, renderer
+from .runtime.robots import MultiHostRobotsCache, RobotsPolicy
 from .scope import ScopePolicy, classify_url, normalize_url
-from .simulation import network, renderer
 from .simulation.catalog import Agent
-from .simulation.robots import RobotsPolicy
 from .storage import SiteUrlStore
 from .task_output import open_task_directory
 
@@ -58,6 +63,8 @@ class SiteCrawler:
             exclude_extensions=app_config.exclude_extensions,
         )
         self._cache_mode = req.effective_cache_mode()
+        self._detail_per_pattern = req.effective_detail_per_pattern()
+        self._js_render_mode = req.effective_js_render_mode()
         self.output_dir = open_task_directory(app_config.output_dir, self.policy, self._cache_mode, req.cache_dir)
         self.log_file_path: Path = self.output_dir / "crawl.log"
         self.store = SiteUrlStore(self.output_dir / "site_urls.db")
@@ -89,11 +96,12 @@ class SiteCrawler:
         self._finished_at = ""
         self._active_workers = 0
         self._crawled_this_run = 0
+        self._detail_pattern_counts: dict[str, int] = {}
+        self._skipped_by_pattern_limit = 0
         self._exported_files: list[dict[str, Any]] = []
         self._split_domain_dirs: list[str] = []
         self._logs: deque[LogEntry] = deque(maxlen=600)
         self._last_emit_mono = 0.0
-        self._robots: RobotFileParser | None = None
         self._thread: threading.Thread | None = None
 
         self._render_slots = threading.BoundedSemaphore(min(3, max(req.workers, 1)))
@@ -102,8 +110,12 @@ class SiteCrawler:
         self._render_asset_cache = AssetCache()
         self._rendered_urls: set[str] = set()
         self._incomplete_js_urls: set[str] = set()
-        self._render_agent = Agent(app_config.user_agent, "站点链接发现", app_config.user_agent,
-                                   page_headers=(("Accept-Language", app_config.accept_language),))
+        self._render_agent = Agent(
+            app_config.user_agent,
+            "站点链接发现",
+            app_config.user_agent,
+            page_headers=(("Accept-Language", app_config.accept_language),),
+        )
         self._render_robots = RobotsPolicy(self._render_agent, req.timeout) if req.respect_robots else None
 
         self.client = ResilientHttpClient(
@@ -115,8 +127,14 @@ class SiteCrawler:
             verify_ssl=app_config.verify_ssl,
             http_proxy=app_config.http_proxy,
             https_proxy=app_config.https_proxy,
+            allow_private_network=app_config.effective_allow_private_network,
+            allow_fake_ip=app_config.effective_simulation_allow_fake_ip,
             pause_check=self._wait_if_paused,
             stop_event=self._stop_event,
+        )
+        self._robots_cache = MultiHostRobotsCache(
+            user_agent=app_config.user_agent,
+            fetcher=self._fetch_robots_text,
         )
 
     # ---------------- Logging & Event Emission ----------------
@@ -153,6 +171,7 @@ class SiteCrawler:
             current_url = self._current_url
             adapter_name = self._adapter_name
             js_incomplete = len(self._incomplete_js_urls)
+            skipped_pat = max(self._skipped_by_pattern_limit, stats.get("skipped_by_pattern_limit", 0))
             error_msg = self._error_message
             started_at = self._started_at
             finished_at = self._finished_at
@@ -202,18 +221,20 @@ class SiteCrawler:
             pending_structure=stats["pending_structure"],
             pending_detail=stats["pending_detail"],
             failed_pages=stats["failed_pages"],
+            js_incomplete_pages=js_incomplete,
+            skipped_by_pattern_limit=skipped_pat,
             l1_count=stats["l1_count"],
             l2_count=stats["l2_count"],
             l3_count=stats["l3_count"],
             host_count=stats["host_count"],
             max_pages=self.req.max_pages,
+            detail_per_pattern=self._detail_per_pattern,
             progress_pct=pct,
             pages_per_sec=speed,
             elapsed_seconds=elapsed,
             started_at=started_at,
             finished_at=finished_at,
             error_message=error_msg,
-            js_incomplete_pages=js_incomplete,
             by_page_type=stats["by_page_type"],
             by_host=stats["by_host"],
             exported_files=exported_files,
@@ -224,9 +245,10 @@ class SiteCrawler:
         if not self.on_event:
             return
         now = time.monotonic()
-        if not force and (now - self._last_emit_mono) < 0.35:
-            return
-        self._last_emit_mono = now
+        with self._state_lock:
+            if not force and (now - self._last_emit_mono) < 0.35:
+                return
+            self._last_emit_mono = now
         self.on_event("snapshot", self.snapshot().to_dict())
 
     def _set_phase(self, phase: str) -> None:
@@ -238,7 +260,7 @@ class SiteCrawler:
 
     def start(self) -> None:
         with self._state_lock:
-            if self._status in ("running", "pausing", "paused"):
+            if self._status in ("running", "pausing", "paused", "stopping"):
                 return
             self._status = "running"
             self._started_mono = time.monotonic()
@@ -257,6 +279,8 @@ class SiteCrawler:
 
     def pause(self) -> dict[str, Any]:
         with self._state_lock:
+            if self._stop_event.is_set() or self._status == "stopping":
+                return {"ok": False, "status": self._status, "message": "任务正在停止，无法暂停"}
             if self._status != "running":
                 return {"ok": False, "status": self._status, "message": "当前任务未处于运行状态"}
             self._status = "pausing"
@@ -265,12 +289,10 @@ class SiteCrawler:
             self._resume_event.clear()
         self.log("WARN", "⏸ 已收到暂停指令，正在等待当前请求安全落盘并暂停...")
         self._emit_snapshot(force=True)
-        # Background thread transitions pausing -> paused and writes snapshot export once paused
         threading.Thread(target=self._finalize_pause_snapshot, daemon=True).start()
         return {"ok": True, "status": "pausing", "message": "正在暂停..."}
 
     def _finalize_pause_snapshot(self) -> None:
-        # Wait briefly for in-flight HTTP calls to enter pause barrier
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if self._stop_event.is_set() or not self._pause_requested.is_set():
@@ -292,6 +314,8 @@ class SiteCrawler:
 
     def resume(self) -> dict[str, Any]:
         with self._state_lock:
+            if self._stop_event.is_set() or self._status == "stopping":
+                return {"ok": False, "status": self._status, "message": "任务正在停止，无法恢复"}
             if self._status not in ("paused", "pausing"):
                 return {"ok": False, "status": self._status, "message": "当前任务未处于暂停状态"}
             if self._pause_started_mono is not None:
@@ -306,8 +330,11 @@ class SiteCrawler:
 
     def stop(self) -> dict[str, Any]:
         with self._state_lock:
+            if self._status == "stopping":
+                return {"ok": False, "status": "stopping", "message": "任务正在停止并导出，请稍候..."}
             if self._status in ("completed", "stopped", "error", "idle"):
                 return {"ok": False, "status": self._status, "message": "当前任务已结束"}
+            self._status = "stopping"
             self._stop_event.set()
             self._pause_requested.clear()
             self._resume_event.set()
@@ -326,13 +353,17 @@ class SiteCrawler:
             raise CrawlStoppedError("Task stopped")
 
     def export_snapshot(self, reason: str = "manual") -> dict[str, Any]:
-        """Thread-safe on-demand or automatic export to output/<domain>/."""
+        """Thread-safe on-demand or automatic export to output/<task>/."""
         with self._export_lock:
-            cur_total = self.store.get_stats()["discovered_urls"]
+            stats = self.store.get_stats()
+            cur_total = stats["discovered_urls"]
             with self._state_lock:
                 js_incomplete = len(self._incomplete_js_urls)
+                skipped_pat = max(self._skipped_by_pattern_limit, stats.get("skipped_by_pattern_limit", 0))
             extra_meta = {
                 "js_incomplete_pages": js_incomplete,
+                "detail_per_pattern": self._detail_per_pattern,
+                "skipped_by_pattern_limit": skipped_pat,
                 "task_id": self.task_id,
                 "scope": self.policy.scope,
                 "scope_description": self.policy.description,
@@ -365,13 +396,66 @@ class SiteCrawler:
 
     # ---------------- Helper Methods ----------------
 
+    def _fetch_robots_text(self, robots_url: str) -> tuple[int, str]:
+        self._wait_if_paused()
+        resp = self.client.request(robots_url, allow_non_2xx=True)
+        return resp.status, (resp.text() if 200 <= resp.status < 300 and resp.body else "")
+
     def _can_fetch_robots(self, url: str) -> bool:
-        if not self.req.respect_robots or self._robots is None:
+        if not self.req.respect_robots:
             return True
         try:
-            return self._robots.can_fetch(self.app_config.user_agent, url)
+            allowed = self._robots_cache.can_fetch(url)
+            delay = self._robots_cache.crawl_delay(url)
+            if delay is not None and delay > 0:
+                host = (urlsplit(url).hostname or "").lower()
+                self.client.set_host_min_delay(host, delay)
+            return allowed
+        except CrawlStoppedError:
+            raise
         except Exception:
             return True
+
+    def _reserve_detail_pattern_slot(self, pattern: str) -> bool:
+        if self._detail_per_pattern <= 0 or not pattern:
+            return True
+        with self._state_lock:
+            cur = self._detail_pattern_counts.get(pattern, 0)
+            if cur >= self._detail_per_pattern:
+                self._skipped_by_pattern_limit += 1
+                return False
+            self._detail_pattern_counts[pattern] = cur + 1
+            return True
+
+    def _release_detail_pattern_slot(self, pattern: str) -> None:
+        if self._detail_per_pattern <= 0 or not pattern:
+            return
+        with self._state_lock:
+            cur = self._detail_pattern_counts.get(pattern, 0)
+            if cur > 0:
+                self._detail_pattern_counts[pattern] = cur - 1
+
+    def _should_render_js(
+        self,
+        parsed: ParsedPage,
+        item_phase: str,
+        static_in_scope_links: int,
+    ) -> bool:
+        if not parsed.has_javascript:
+            return False
+        mode = self._js_render_mode
+        if mode == "off":
+            return False
+        if mode == "all":
+            return True
+        if mode == "structure_only":
+            return item_phase == "structure"
+        # mode == "auto": render all main structure pages, plus detail pages that look JS-driven/SPA
+        if item_phase == "structure":
+            return True
+        if parsed.has_spa_shell:
+            return True
+        return static_in_scope_links < 3
 
     def _record_and_enqueue(
         self,
@@ -428,6 +512,7 @@ class SiteCrawler:
                         "phase": phase,
                         "parent_url": parent_url,
                         "anchor_text": anchor_text,
+                        "url_pattern": info["url_pattern"],
                     }
                 ]
             )
@@ -474,30 +559,60 @@ class SiteCrawler:
                     continue
                 source = row.get("source")
                 if source in ("rendered_link", "card_navigation") and len(row["href"]) <= 8192:
-                    links.append(ExtractedLink(row["href"], str(row.get("anchor_text", ""))[:160],
-                                               in_nav=bool(row.get("in_nav")), source=source))
+                    links.append(
+                        ExtractedLink(
+                            row["href"],
+                            str(row.get("anchor_text", ""))[:160],
+                            in_nav=bool(row.get("in_nav")),
+                            source=source,
+                        )
+                    )
             return links
 
-    def _fetch_and_process_item(self, item: dict[str, Any], phase_mode: str) -> None:
+    def _fetch_and_process_item(self, item: dict[str, Any], phase_mode: str) -> str:
         url = item["url"]
         depth = item["depth"]
         parent_url = item["parent_url"]
         anchor_text = item["anchor_text"]
+        item_phase = item["phase"]
+
+        # Enforce per-URL-pattern sampling cap for detail pages in two_phase mode
+        detail_pattern = ""
+        reserved_slot = False
+        if item_phase != "structure" and self._detail_per_pattern > 0:
+            detail_pattern = item.get("url_pattern") or classify_url(
+                url=url,
+                policy=self.policy,
+                depth=depth,
+                in_nav=False,
+                structure_max_depth=self.req.structure_max_depth,
+            )["url_pattern"]
+            if not self._reserve_detail_pattern_slot(detail_pattern):
+                self.store.mark_queue_status(url, "skipped_pattern_limit")
+                self._emit_snapshot()
+                return ""
+            reserved_slot = True
 
         if not self._can_fetch_robots(url):
+            if reserved_slot:
+                self._release_detail_pattern_slot(detail_pattern)
             self.store.mark_queue_status(url, "skipped")
-            return
+            return ""
 
         with self._state_lock:
             self._current_url = url
         self._emit_snapshot()
 
         try:
-            resp = self.client.request(url, allow_non_2xx=True)
+            resp = self.client.request(url, allow_non_2xx=True, skip_binary_body=True)
         except CrawlStoppedError:
+            if reserved_slot:
+                self._release_detail_pattern_slot(detail_pattern)
             self.store.mark_queue_status(url, "pending")
             raise
         except Exception as exc:
+            if reserved_slot:
+                self._release_detail_pattern_slot(detail_pattern)
             self.store.upsert_urls(
                 [
                     {
@@ -505,7 +620,7 @@ class SiteCrawler:
                         "host": (urlsplit(url).hostname or "").lower(),
                         "path": urlsplit(url).path or "/",
                         "depth": depth,
-                        "phase": item["phase"],
+                        "phase": item_phase,
                         "is_crawled": -1,
                         "error_msg": str(exc)[:300],
                         "crawled_at": utc_now_iso(),
@@ -517,7 +632,7 @@ class SiteCrawler:
             with self._state_lock:
                 self._crawled_this_run += 1
             self._emit_snapshot()
-            return
+            return ""
 
         final_url = normalize_url(
             resp.url,
@@ -527,22 +642,41 @@ class SiteCrawler:
 
         # Handle entry redirect host aliasing (e.g. example.com -> www.example.com)
         if depth == 0 and final_url != url:
-            self.policy.register_redirect_host(final_url)
+            with self._state_lock:
+                self.policy.register_redirect_host(final_url)
 
         is_html = "html" in resp.content_type.lower() or "xhtml" in resp.content_type.lower() or (
             resp.content_type == "" and b"<html" in resp.body[:2048].lower()
         )
+        final_in_scope = self.policy.allows(final_url)
 
         title = ""
+        canonical_url = ""
+        html_text = ""
         extracted_links_count = 0
         url_rows_to_upsert: list[dict[str, Any]] = []
         queue_items_to_add: list[dict[str, Any]] = []
+        redirect_out_of_scope = (final_url != url) and not final_in_scope
 
-        if 200 <= resp.status < 400 and is_html and resp.body:
+        if 200 <= resp.status < 400 and is_html and resp.body and not redirect_out_of_scope:
             html_text = resp.text()
             parsed = parse_html_page(html_text, final_url, discover_components=self.req.discover_js_links)
             title = parsed.best_title
-            if self.req.discover_js_links and parsed.has_javascript and self.policy.allows(final_url):
+            canonical_url = parsed.canonical_url
+
+            # Count in-scope static links to inform smart JS rendering heuristics
+            static_in_scope = 0
+            for link in parsed.links:
+                cand = normalize_url(
+                    link.href,
+                    base_url=parsed.base_href,
+                    ignore_query=self.req.ignore_query_params,
+                    strip_query_params=self.app_config.strip_query_params,
+                )
+                if cand and self.policy.allows(cand):
+                    static_in_scope += 1
+
+            if self._should_render_js(parsed, item_phase, static_in_scope) and final_in_scope:
                 should_render = False
                 with self._state_lock:
                     if final_url not in self._rendered_urls:
@@ -599,7 +733,6 @@ class SiteCrawler:
                     }
                 )
 
-                # Decide queueing depth bounds
                 should_enqueue = False
                 if link_phase == "structure" and next_depth <= self.req.structure_max_depth:
                     should_enqueue = True
@@ -615,6 +748,7 @@ class SiteCrawler:
                             "phase": link_phase,
                             "parent_url": final_url,
                             "anchor_text": link.anchor_text,
+                            "url_pattern": l_info["url_pattern"],
                         }
                     )
 
@@ -625,20 +759,29 @@ class SiteCrawler:
             if js_count:
                 self.log("INFO", f"JS 补充发现 {js_count} 个目录范围内链接：{final_url}")
 
-        # Record the crawled page itself
+        is_ok = 200 <= resp.status < 400 and not redirect_out_of_scope
+        if reserved_slot and not is_ok:
+            self._release_detail_pattern_slot(detail_pattern)
+
         self_info = classify_url(
             url=url,
             policy=self.policy,
             depth=depth,
-            in_nav=(item["phase"] == "structure"),
+            in_nav=(item_phase == "structure"),
             structure_max_depth=self.req.structure_max_depth,
         )
+        error_msg = ""
+        if redirect_out_of_scope:
+            error_msg = f"重定向超出抓取范围: {final_url[:220]}"
+        elif not (200 <= resp.status < 400):
+            error_msg = f"HTTP {resp.status}"
+
         self_row = {
             "url": url,
             "host": self_info["host"],
             "path": self_info["path"],
             "depth": depth,
-            "phase": item["phase"],
+            "phase": item_phase,
             "page_type": self_info["page_type"],
             "l1": self_info["l1"],
             "l2": self_info["l2"],
@@ -647,12 +790,13 @@ class SiteCrawler:
             "title": title,
             "anchor_text": anchor_text,
             "parent_url": parent_url,
+            "canonical_url": canonical_url,
             "http_status": resp.status,
             "content_type": resp.content_type.split(";", 1)[0].strip(),
             "outlinks_count": extracted_links_count,
             "source": "structure_crawl" if phase_mode == "structure" else "detail_crawl",
-            "is_crawled": 1 if 200 <= resp.status < 400 else -1,
-            "error_msg": "" if 200 <= resp.status < 400 else f"HTTP {resp.status}",
+            "is_crawled": 1 if is_ok else -1,
+            "error_msg": error_msg,
             "crawled_at": utc_now_iso(),
         }
         url_rows_to_upsert.insert(0, self_row)
@@ -664,6 +808,7 @@ class SiteCrawler:
         with self._state_lock:
             self._crawled_this_run += 1
         self._emit_snapshot()
+        return html_text
 
     def _discover_robots_and_sitemaps(self, extra_sitemaps: list[str] | None = None) -> int:
         self._set_phase("sitemap")
@@ -674,13 +819,15 @@ class SiteCrawler:
         self.log("INFO", f"正在检查 robots.txt: {robots_url}")
         try:
             self._wait_if_paused()
-            resp = self.client.request(robots_url, allow_non_2xx=True)
-            if 200 <= resp.status < 300 and resp.body:
-                rp, declared_sitemaps = parse_robots_txt(resp.text(), robots_url)
-                self._robots = rp
-                sitemap_candidates.extend(declared_sitemaps)
-                if declared_sitemaps:
-                    self.log("INFO", f"从 robots.txt 发现 {len(declared_sitemaps)} 个 Sitemap 入口。")
+            rules, declared_sitemaps = self._robots_cache.load_origin(origin)
+            if rules is not None:
+                delay = rules.crawl_delay(self.app_config.user_agent)
+                if delay is not None and delay > 0 and self.req.respect_robots:
+                    self.client.set_host_min_delay(self.policy.entry_host, delay)
+                    self.log("INFO", f"遵守 robots.txt Crawl-delay={delay}s ({self.policy.entry_host})")
+            sitemap_candidates.extend(declared_sitemaps)
+            if declared_sitemaps:
+                self.log("INFO", f"从 robots.txt 发现 {len(declared_sitemaps)} 个 Sitemap 入口。")
         except CrawlStoppedError:
             raise
         except Exception as exc:
@@ -703,8 +850,15 @@ class SiteCrawler:
         queue_sm: deque[str] = deque(sitemap_candidates)
         total_urls_added = 0
         max_sitemaps = 80
+        truncated_by_limit = False
+        # Track consecutive zero-hit external-host child sitemaps so we prune cross-domain indexes quickly.
+        ext_host_zero_hits: dict[str, int] = {}
+        pruned_ext_hosts: set[str] = set()
 
-        while len(visited_sitemaps) < max_sitemaps:
+        while queue_sm or (total_urls_added == 0 and not guessed_fallback_added):
+            if len(visited_sitemaps) >= max_sitemaps:
+                truncated_by_limit = True
+                break
             if not queue_sm:
                 if total_urls_added == 0 and not guessed_fallback_added:
                     guessed_fallback_added = True
@@ -719,6 +873,14 @@ class SiteCrawler:
 
             sm_url = queue_sm.popleft()
             if sm_url in visited_sitemaps:
+                continue
+            sm_host = (urlsplit(sm_url).hostname or "").lower()
+            is_external_sm = (
+                self.policy.scope != "subdomain"
+                and sm_host
+                and sm_host not in self.policy.accepted_hosts
+            )
+            if is_external_sm and sm_host in pruned_ext_hosts:
                 continue
             visited_sitemaps.add(sm_url)
 
@@ -748,11 +910,12 @@ class SiteCrawler:
 
             try:
                 parsed = parse_sitemap_bytes(resp.body, sm_url)
-            except Exception:
+            except Exception as exc:
+                self.log("WARN", f"解析 Sitemap 跳过 ({sm_url}): {exc}")
                 continue
 
             if parsed["kind"] == "sitemapindex":
-                sub_list = parsed["sub_sitemaps"]
+                sub_list = [urljoin(sm_url, sub) for sub in parsed["sub_sitemaps"]]
                 self.log("INFO", f"发现 Sitemap 索引 {sm_url}，包含 {len(sub_list)} 个子 Sitemap")
                 for sub_url in sub_list:
                     if sub_url not in visited_sitemaps:
@@ -793,8 +956,6 @@ class SiteCrawler:
                             "source": "sitemap",
                         }
                     )
-                    # Enqueue structural sitemap URLs so Phase 1 grabs their titles & child links;
-                    # enqueue detail URLs for Phase 2 in two_phase mode.
                     if phase == "structure" or self.req.crawl_mode == "two_phase":
                         queue_items.append(
                             {
@@ -804,6 +965,7 @@ class SiteCrawler:
                                 "phase": phase,
                                 "parent_url": sm_url,
                                 "anchor_text": "",
+                                "url_pattern": info["url_pattern"],
                             }
                         )
 
@@ -813,8 +975,25 @@ class SiteCrawler:
                         self.store.enqueue_many(queue_items)
                     total_urls_added += len(url_rows)
                     self.log("INFO", f"解析 Sitemap {sm_url} -> 符合当前范围 {len(url_rows)} 条 URL")
+                    if is_external_sm:
+                        ext_host_zero_hits[sm_host] = 0
+                elif is_external_sm:
+                    ext_host_zero_hits[sm_host] = ext_host_zero_hits.get(sm_host, 0) + 1
+                    if ext_host_zero_hits[sm_host] >= 2:
+                        pruned_ext_hosts.add(sm_host)
+                        self.log(
+                            "INFO",
+                            f"外域 Sitemap 主机 {sm_host} 连续未命中当前抓取范围，已自动跳过其余子 Sitemap。",
+                        )
+
                 self.store.mark_task_done(task_key, len(url_rows))
                 self._emit_snapshot(force=True)
+
+        if truncated_by_limit and queue_sm:
+            self.log(
+                "WARN",
+                f"已达单次任务最大 Sitemap 拉取上限（{max_sitemaps} 个），跳过剩余 {len(queue_sm)} 个子 Sitemap。",
+            )
 
         if total_urls_added > 0:
             self.log("SUCCESS", f"Sitemap 阶段完成：共收集范围内 URL {total_urls_added} 条。")
@@ -832,7 +1011,7 @@ class SiteCrawler:
             if max_pages_cap <= 0:
                 return False
             with self._state_lock:
-                return self._crawled_this_run >= max_pages_cap
+                return (self._crawled_this_run + in_flight) >= max_pages_cap
 
         def worker_loop() -> None:
             nonlocal in_flight
@@ -842,11 +1021,6 @@ class SiteCrawler:
                 try:
                     self._wait_if_paused()
                 except CrawlStoppedError:
-                    return
-
-                if _hit_page_limit():
-                    with cond:
-                        cond.notify_all()
                     return
 
                 item: dict[str, Any] | None = None
@@ -870,7 +1044,6 @@ class SiteCrawler:
                         cond.wait(timeout=0.3)
 
                 if item is None:
-                    # Woke up due to pause request; loop back to pause barrier
                     continue
 
                 with self._state_lock:
@@ -908,7 +1081,16 @@ class SiteCrawler:
             self.log("STAGE", f"启动抓取任务：{self.policy.entry_url}")
             self.log("INFO", f"抓取范围：{self.policy.description}")
             self.log("INFO", f"输出目录：{self.output_dir}")
+            if self.req.crawl_mode == "two_phase" and self._detail_per_pattern > 0:
+                self.log("INFO", f"详情页抽样上限：每种泛化 URL 模板最多抓取 {self._detail_per_pattern} 条详情页。")
 
+            if self._cache_mode == "supplement" and self.policy.scope == "subpath" and (
+                not self.store.get_meta("entry_url") or self.store.get_meta("refresh_legacy_snapshot")
+            ):
+                imported = self.store.import_legacy_subpath(self.app_config.output_dir, self.policy)
+                if imported:
+                    self.log("INFO", f"从旧域名缓存恢复了 {self.policy.subpath_prefix} 范围的 {imported} 条 URL。")
+            self.store.set_meta("refresh_legacy_snapshot", False)
             if self._cache_mode == "clear":
                 self.log("WARN", "正在清空本任务的缓存与旧报表...")
                 self.store.clear_all()
@@ -943,6 +1125,10 @@ class SiteCrawler:
                     self.store.reset_in_progress_to_pending()
                     self.log("INFO", f"本任务从空缓存开始抓取，报告将保存为 {self._xlsx_filename}。")
 
+            # Restore already-crawled per-pattern detail counts (matters for supplement/resume)
+            with self._state_lock:
+                self._detail_pattern_counts = self.store.count_crawled_details_by_pattern()
+
             self.store.set_meta("entry_url", self.policy.entry_url)
             self.store.set_meta("scope", self.policy.scope)
             self.store.set_meta("scope_description", self.policy.description)
@@ -950,16 +1136,18 @@ class SiteCrawler:
             self.store.set_meta("cache_mode", self._cache_mode)
             self.store.set_meta("request", self.req.to_dict())
 
-            # Optional Site Adapter detection (e.g. Huawei Community)
-            adapter: HuaweiCommunityAdapter | None = None
+            # Optional Site Adapter detection via registry
+            adapter: BaseSiteAdapter | None = None
             if self.req.enable_site_adapters:
-                adapter = HuaweiCommunityAdapter.match(self.policy, self.client)
+                adapter = match_adapter(self.policy, self.client)
                 if adapter is not None:
                     with self._state_lock:
                         self._adapter_name = adapter.name
+                    if self._cache_mode == "supplement":
+                        adapter.on_prepare_supplement(self.store)
                     self.log(
                         "STAGE",
-                        f"已自动匹配站点适配器 [{adapter.name}]，将结合官方 API 与通用引擎补全结构与详情。",
+                        f"已自动匹配站点适配器 [{adapter.display_name or adapter.name}]，将结合官方接口与通用引擎补全结构与详情。",
                     )
 
             # Seed entry URLs into structure phase
@@ -975,25 +1163,15 @@ class SiteCrawler:
                     enqueue=True,
                 )
 
-            # Probe entry page first (handles canonical redirects like http->https or apex->www before sitemap/BFS)
+            # Probe entry page once (handles canonical redirects & captures homepage HTML for adapters)
             homepage_html = ""
-            if self._crawled_this_run == 0:
+            if self._crawled_this_run == 0 and (self.req.max_pages == 0 or self._crawled_this_run < self.req.max_pages):
                 seed_batch = self.store.pop_next_batch("structure", batch_size=1)
                 if seed_batch:
                     with self._state_lock:
                         self._active_workers += 1
                     try:
-                        # Capture homepage HTML for adapter if needed
-                        if adapter is not None:
-                            try:
-                                probe_resp = self.client.request(seed_batch[0]["url"], allow_non_2xx=True)
-                                if 200 <= probe_resp.status < 400:
-                                    homepage_html = probe_resp.text()
-                            except CrawlStoppedError:
-                                raise
-                            except Exception:
-                                pass
-                        self._fetch_and_process_item(seed_batch[0], phase_mode="structure")
+                        homepage_html = self._fetch_and_process_item(seed_batch[0], phase_mode="structure")
                     finally:
                         with self._state_lock:
                             self._active_workers = max(0, self._active_workers - 1)
@@ -1016,9 +1194,13 @@ class SiteCrawler:
                     homepage_html=homepage_html,
                 )
 
-            structure_cap = self.req.max_pages if self.req.crawl_mode == "structure_only" else (
-                max(50, int(self.req.max_pages * 0.45)) if self.req.max_pages > 0 else 0
-            )
+            if self.req.crawl_mode == "structure_only":
+                structure_cap = self.req.max_pages
+            elif self.req.max_pages > 0:
+                structure_cap = min(self.req.max_pages, max(50, int(self.req.max_pages * 0.45)))
+            else:
+                structure_cap = 0
+
             self._drain_phase(phase_filter="structure", phase_name="structure", max_pages_cap=structure_cap)
 
             st_after_p1 = self.store.get_stats()
@@ -1028,15 +1210,15 @@ class SiteCrawler:
                 f"二级栏目 {st_after_p1['l2_count']} 个、三级栏目 {st_after_p1['l3_count']} 个，"
                 f"结构页 {st_after_p1['structure_urls']} 条，待抓详细队列 {st_after_p1['pending_detail']} 条。",
             )
-            # Intermediate snapshot so user can see structure files immediately
             self.export_snapshot(reason="after_structure")
 
             # Phase 2: Deep Detail Crawl under Main Structure (顺着爬主结构下的详细 URL)
             if self.req.crawl_mode == "two_phase" and not self._stop_event.is_set():
                 self._set_phase("detail")
+                pat_desc = f"，每模板抽样={self._detail_per_pattern}" if self._detail_per_pattern > 0 else "，每模板不限"
                 self.log(
                     "STAGE",
-                    f"阶段二：开始顺着主结构递归抓取详细 URL（最大深度={self.req.max_depth}，最大页数={self.req.max_pages or '不限'}）...",
+                    f"阶段二：开始顺着主结构递归抓取详细 URL（最大深度={self.req.max_depth}，最大页数={self.req.max_pages or '不限'}{pat_desc}）...",
                 )
                 if adapter is not None:
                     adapter.collect_details(
@@ -1068,6 +1250,7 @@ class SiteCrawler:
             return
         finally:
             self._render_session.close()
+            self.client.close()
 
         # Phase 3: Final Export to Single-Domain Folder
         self._set_phase("exporting")
@@ -1079,6 +1262,7 @@ class SiteCrawler:
             self._finished_at = utc_now_iso()
             self._phase = "done"
             self._status = "stopped" if stopped_by_user else "completed"
+            skipped_pat = max(self._skipped_by_pattern_limit, st_final.get("skipped_by_pattern_limit", 0))
 
         self.store.set_meta("last_status", self._status)
         self.store.set_meta("last_finished_at", self._finished_at)
@@ -1091,11 +1275,12 @@ class SiteCrawler:
             if self._cache_mode == "supplement" and self._cached_before_urls > 0
             else ""
         )
+        pat_note = f"，按模板抽样跳过 {skipped_pat} 条冗余详情页" if skipped_pat > 0 else ""
         xlsx_note = f"，Excel 报告：{res['xlsx_filename']}" if res.get("xlsx_filename") else ""
         self.log(
             "SUCCESS",
             f"全部导出完成！共去重 URL {st_final['discovered_urls']} 条{added_note}"
-            f"（主结构 {st_final['structure_urls']} / 详细 {st_final['detail_urls']}），"
+            f"（主结构 {st_final['structure_urls']} / 详细 {st_final['detail_urls']}）{pat_note}，"
             f"输出目录：{self.output_dir}{xlsx_note}{split_note}",
         )
         self._emit_snapshot(force=True)
@@ -1105,11 +1290,15 @@ class SiteCrawler:
             self._current_url = url
         self._emit_snapshot()
 
-    def wait_finished(self) -> None:
+    def wait_finished(self, timeout: float | None = None) -> None:
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(timeout=timeout)
 
     def close(self) -> None:
+        try:
+            self.client.close()
+        except Exception:
+            pass
         try:
             self._render_session.close()
         except Exception:

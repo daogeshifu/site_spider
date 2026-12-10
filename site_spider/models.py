@@ -34,6 +34,7 @@ class CrawlRequest:
     structure_max_depth: int = 2
     max_depth: int = 5
     max_pages: int = 2000  # 0 = unlimited
+    detail_per_pattern: int = 10  # In two_phase mode, max detail pages crawled per URL pattern (0 = unlimited)
     workers: int = 6
     delay: float = 0.2
     timeout: int = 20
@@ -47,12 +48,24 @@ class CrawlRequest:
     cache_mode: str = "new"  # new | supplement | clear
     reset_progress: bool = False  # backward-compatible alias for cache_mode="clear"
     discover_js_links: bool = True
+    js_render_mode: str = "auto"  # auto | structure_only | all | off
     cache_dir: str = ""
 
     def effective_cache_mode(self) -> str:
         if self.reset_progress or self.cache_mode == "clear":
             return "clear"
         return self.cache_mode
+
+    def effective_detail_per_pattern(self) -> int:
+        if self.crawl_mode != "two_phase":
+            return 0
+        return max(0, int(self.detail_per_pattern or 0))
+
+    def effective_js_render_mode(self) -> str:
+        if not self.discover_js_links:
+            return "off"
+        mode = (self.js_render_mode or "auto").strip().lower()
+        return mode if mode in ("auto", "structure_only", "all", "off") else "auto"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -86,7 +99,7 @@ class TaskSnapshot:
     output_dir: str
     subpath_prefix: str = ""
     xlsx_filename: str = ""
-    status: str = "idle"  # idle | running | pausing | paused | completed | stopped | error
+    status: str = "idle"  # idle | running | pausing | paused | stopping | completed | stopped | error
     phase: str = "init"  # init | sitemap | structure | detail | exporting | done
     phase_label: str = "准备中"
     current_url: str = ""
@@ -103,12 +116,14 @@ class TaskSnapshot:
     pending_detail: int = 0
     failed_pages: int = 0
     js_incomplete_pages: int = 0
+    skipped_by_pattern_limit: int = 0
     l1_count: int = 0
     l2_count: int = 0
     l3_count: int = 0
     host_count: int = 0
 
     max_pages: int = 2000
+    detail_per_pattern: int = 10
     progress_pct: float = 0.0
     pages_per_sec: float = 0.0
     elapsed_seconds: float = 0.0

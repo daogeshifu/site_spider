@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 # Common multi-part public suffixes so we don't require external tldextract.
 MULTI_PART_TLDS = {
@@ -122,6 +122,27 @@ def extract_subpath_prefix(path: str) -> str:
     return cleaned + "/"
 
 
+def _format_netloc(host: str, port: int | None) -> str:
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{formatted_host}:{port}" if port else formatted_host
+
+
+def _canonicalize_path_encoding(path: str) -> str:
+    """Normalize percent-encoding casing and encode non-ASCII chars consistently."""
+    if not path:
+        return "/"
+    # Decode unreserved ASCII chars & normalize hex uppercase, encode non-ASCII as UTF-8
+    def _norm_pct(match: re.Match) -> str:
+        code = int(match.group(1), 16)
+        ch = chr(code)
+        if code < 128 and (ch.isalnum() or ch in "-._~"):
+            return ch
+        return f"%{code:02X}"
+
+    cleaned = re.sub(r"%([0-9a-fA-F]{2})", _norm_pct, path)
+    return quote(cleaned, safe="/%:@!$&'()*+,;=-._~")
+
+
 def normalize_entry_url(raw_url: str) -> str:
     """Ensure scheme, clean host, remove fragment."""
     text = (raw_url or "").strip()
@@ -139,9 +160,10 @@ def normalize_entry_url(raw_url: str) -> str:
     port = parts.port
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
-    netloc = f"{host}:{port}" if port else host
+    netloc = _format_netloc(host, port)
     path = parts.path or "/"
     path = re.sub(r"/{2,}", "/", path)
+    path = _canonicalize_path_encoding(path)
     return urlunsplit((scheme, netloc, path, parts.query, ""))
 
 
@@ -176,12 +198,12 @@ def normalize_url(
         return None
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
-    netloc = f"{host}:{port}" if port else host
+    netloc = _format_netloc(host, port)
 
     path = parts.path or "/"
     path = re.sub(r"/{2,}", "/", path)
     # Normalize dot segments if any remained
-    if "/./" in path or "/../" in path:
+    if "/./" in path or "/../" in path or path.endswith(("/.", "/..")):
         segs: list[str] = []
         for seg in path.split("/"):
             if seg == "" or seg == ".":
@@ -191,8 +213,9 @@ def normalize_url(
                     segs.pop()
             else:
                 segs.append(seg)
-        trailing = "/" if path.endswith("/") and segs else ""
+        trailing = "/" if (path.endswith("/") or path.endswith(("/.", "/.."))) and segs else ""
         path = "/" + "/".join(segs) + trailing
+    path = _canonicalize_path_encoding(path)
 
     query = ""
     if not ignore_query and parts.query:
@@ -286,8 +309,9 @@ class ScopePolicy:
             if self.root_url.rstrip("/") != self.entry_url.rstrip("/"):
                 seeds.append(self.root_url)
             return seeds
-        # subpath
-        return [self.entry_url]
+        if self.allows(self.entry_url):
+            return [self.entry_url]
+        return [self.root_url.rstrip("/") + self.subpath_prefix]
 
     @property
     def domain_dir_name(self) -> str:
@@ -295,6 +319,18 @@ class ScopePolicy:
         if self.scope == "subdomain":
             return sanitize_domain_dirname(self.registrable_domain)
         return sanitize_domain_dirname(self.entry_netloc)
+
+    def task_folder_name(self, scope: str | None = None) -> str:
+        scope = scope or self.scope
+        host = self.registrable_domain if scope == "subdomain" else self.entry_netloc
+        path = self.subpath_prefix.strip("/") if scope == "subpath" else scope
+        label = re.sub(r"[^a-zA-Z0-9_-]+", "-", path).strip("-") or "subpath"
+        return f"{sanitize_domain_dirname(host)[:100]}-{label[:80]}"
+
+    def cache_identity(self) -> tuple[str, ...]:
+        if self.scope == "subpath":
+            return self.scope, self.scheme, self.entry_netloc, self.subpath_prefix
+        return self.scope, self.entry_url
 
     def task_folder_prefix(self, scope: str | None = None) -> str:
         scope = scope or self.scope
@@ -355,25 +391,25 @@ class ScopePolicy:
             "entry_netloc": self.entry_netloc,
             "registrable_domain": self.registrable_domain,
             "subpath_prefix": self.subpath_prefix,
-            "domain_dir_name": self.task_folder_prefix() + "<任务编号>",
+            "domain_dir_name": self.task_folder_name(),
             "scopes": {
                 "root": {
                     "label": "根目录",
                     "rule": f"{self.scheme}://{self.entry_netloc}/*",
                     "seed": self.root_url,
-                    "output_folder": self.task_folder_prefix("root") + "<任务编号>",
+                    "output_folder": self.task_folder_name("root"),
                 },
                 "subdomain": {
                     "label": "二级域名",
                     "rule": f"*.{self.registrable_domain}/* (含 {self.registrable_domain})",
                     "seed": self.entry_url,
-                    "output_folder": self.task_folder_prefix("subdomain") + "<任务编号>",
+                    "output_folder": self.task_folder_name("subdomain"),
                 },
                 "subpath": {
                     "label": "子目录",
                     "rule": f"{self.scheme}://{self.entry_netloc}{self.subpath_prefix}*",
                     "seed": self.entry_url,
-                    "output_folder": self.task_folder_prefix("subpath") + "<任务编号>",
+                    "output_folder": self.task_folder_name("subpath"),
                 },
             },
         }
@@ -456,21 +492,28 @@ def classify_url(
         if q_keys:
             base_pattern += "?" + "&".join(f"{k}={{val}}" for k in q_keys)
 
+    # Collapse dynamic path segments (IDs, UUIDs, slugs, hashes) before labeling L1/L2/L3
+    # so thousands of article/topic IDs don't explode the section hierarchy.
+    rel_labels = [
+        _generalize_segment(seg, i, len(segments))[0]
+        for i, seg in enumerate(segments)
+    ]
+
     # Extract L1 / L2 / L3 hierarchy labels
     if policy.scope == "subdomain" and host != policy.entry_host:
         # In multi-subdomain crawls, include subdomain clearly in hierarchy
         l1 = host
-        l2 = segments[0] if len(segments) >= 1 else "首页"
-        l3 = segments[1] if len(segments) >= 2 else ""
+        l2 = rel_labels[0] if len(rel_labels) >= 1 else "首页"
+        l3 = rel_labels[1] if len(rel_labels) >= 2 else ""
     else:
-        if not segments:
+        if not rel_labels:
             l1 = "首页"
             l2 = ""
             l3 = ""
         else:
-            l1 = segments[0]
-            l2 = segments[1] if len(segments) >= 2 else ""
-            l3 = segments[2] if len(segments) >= 3 else ""
+            l1 = rel_labels[0]
+            l2 = rel_labels[1] if len(rel_labels) >= 2 else ""
+            l3 = rel_labels[2] if len(rel_labels) >= 3 else ""
 
     # Determine page_type
     low_segs = [s.lower() for s in segments]

@@ -11,19 +11,29 @@
     sse: null,
     pollTimer: null,
     refreshTimer: null,
+    activeTab: "tree",
+    lastTreeDataKey: "",
+    lastUrlsDataKey: "",
     page: 1,
     pageSize: 50,
     totalUrls: 0,
-    logCount: 0,
+    logEntries: [],
     expandedL1: new Set(),
     previewTimer: null,
     manualSubpath: false,
+    scopedTaskFolders: false,
+    previewCacheDir: "",
+    savedDetailPerPattern: 10,
   };
 
   // DOM helpers
   const $ = (id) => document.getElementById(id);
 
   const els = {
+    authBanner: $("authBanner"),
+    authTokenInput: $("authTokenInput"),
+    btnAuthLogin: $("btnAuthLogin"),
+
     targetUrl: $("targetUrl"),
     customSubpath: $("customSubpath"),
     customSubpathWrap: $("customSubpathWrap"),
@@ -31,14 +41,18 @@
     structureMaxDepth: $("structureMaxDepth"),
     maxDepth: $("maxDepth"),
     maxPages: $("maxPages"),
+    detailPerPatternField: $("detailPerPatternField"),
+    detailPerPattern: $("detailPerPattern"),
+    detailPerPatternHint: $("detailPerPatternHint"),
     workers: $("workers"),
-    delay: $("delay"),
     settingsSummary: $("settingsSummary"),
     useSitemap: $("useSitemap"),
     discoverJsLinks: $("discoverJsLinks"),
+    jsRenderMode: $("jsRenderMode"),
     ignoreQuery: $("ignoreQuery"),
     respectRobots: $("respectRobots"),
     enableAdapters: $("enableAdapters"),
+    adapterSwitchText: $("adapterSwitchText"),
     splitSubdomains: $("splitSubdomains"),
 
     historyActionBar: $("historyActionBar"),
@@ -47,6 +61,7 @@
     btnHistorySupplement: $("btnHistorySupplement"),
     btnHistoryClearRecrawl: $("btnHistoryClearRecrawl"),
     btnHistoryRegenExcel: $("btnHistoryRegenExcel"),
+    btnHistoryDelete: $("btnHistoryDelete"),
 
     resultDownloadBanner: $("resultDownloadBanner"),
     resultDownloadTitle: $("resultDownloadTitle"),
@@ -65,6 +80,8 @@
     btnManualRefresh: $("btnManualRefresh"),
     autoRefreshResults: $("autoRefreshResults"),
     autoScrollLog: $("autoScrollLog"),
+    logLevelFilter: $("logLevelFilter"),
+    logSearchInput: $("logSearchInput"),
 
     domainHistorySelect: $("domainHistorySelect"),
     globalStatusBadge: $("globalStatusBadge"),
@@ -114,9 +131,11 @@
     filesGrid: $("filesGrid"),
 
     filterSearch: $("filterSearch"),
+    filterCrawlState: $("filterCrawlState"),
     filterPhase: $("filterPhase"),
     filterPageType: $("filterPageType"),
     filterL1: $("filterL1"),
+    filterL2: $("filterL2"),
     btnFilterClear: $("btnFilterClear"),
     paginationInfo: $("paginationInfo"),
     pageIndicator: $("pageIndicator"),
@@ -145,10 +164,43 @@
     return Number(n || 0).toLocaleString("zh-CN");
   }
 
+  function syncDetailPerPatternField() {
+    const isTwoPhase = els.crawlMode.value === "two_phase";
+    if (isTwoPhase) {
+      els.detailPerPattern.disabled = false;
+      els.detailPerPatternField.classList.remove("is-disabled");
+      els.detailPerPatternHint.textContent = "每模板，0 为不限";
+      els.detailPerPattern.value = String(state.savedDetailPerPattern);
+    } else {
+      if (!els.detailPerPattern.disabled) {
+        const cur = Number(els.detailPerPattern.value);
+        if (!Number.isNaN(cur) && cur >= 0) {
+          state.savedDetailPerPattern = cur;
+        }
+      }
+      els.detailPerPattern.value = "0";
+      els.detailPerPattern.disabled = true;
+      els.detailPerPatternField.classList.add("is-disabled");
+      els.detailPerPatternHint.textContent = "不适用";
+    }
+    updateSettingsSummary();
+  }
+
+  function syncJsRenderModeField() {
+    const enabled = els.discoverJsLinks.checked;
+    els.jsRenderMode.disabled = !enabled;
+  }
+
   function updateSettingsSummary() {
     const pages = Number(els.maxPages.value || 0);
     const limit = pages ? `${formatNumber(pages)} 页` : "不限页数";
-    els.settingsSummary.textContent = `${limit} · ${els.workers.value || 6} 线程`;
+    const parts = [limit];
+    if (els.crawlMode.value === "two_phase") {
+      const dpp = Number(els.detailPerPattern.value || 0);
+      parts.push(dpp > 0 ? `详情 ${formatNumber(dpp)}/模板` : "详情不限");
+    }
+    parts.push(`${els.workers.value || 6} 线程`);
+    els.settingsSummary.textContent = parts.join(" · ");
   }
 
   function showToast(msg, type = "info", duration = 4500) {
@@ -168,6 +220,10 @@
       ...options,
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (resp.status === 401 && data.auth_required) {
+      els.authBanner.classList.remove("hidden");
+      throw new Error(data.error || "需要输入访问令牌进行认证");
+    }
     if (!resp.ok || data.ok === false) {
       throw new Error(data.error || data.message || `请求失败 (${resp.status})`);
     }
@@ -195,6 +251,10 @@
 
   function customSubpathOverride() {
     return getSelectedScope() === "subpath" && state.manualSubpath ? els.customSubpath.value.trim() : "";
+  }
+
+  function selectedCacheMode() {
+    return document.querySelector('input[name="cacheMode"]:checked').value;
   }
 
   function renderResultDownloadBanner(domainName, files, opts = {}) {
@@ -227,7 +287,7 @@
     }
 
     const status = opts.status || "completed";
-    const isRunning = status === "running" || status === "pausing";
+    const isRunning = ["running", "pausing", "stopping"].includes(status);
     els.resultDownloadBanner.classList.toggle("is-preview", isRunning);
 
     if (status === "completed") {
@@ -250,6 +310,8 @@
 
   function scheduleScopePreview() {
     clearTimeout(state.previewTimer);
+    state.previewCacheDir = "";
+    if (state.scopedTaskFolders) $("cacheStatus").textContent = "";
     state.previewTimer = setTimeout(updateScopePreview, 180);
   }
 
@@ -263,19 +325,29 @@
     try {
       const scope = getSelectedScope();
       const custom_subpath = customSubpathOverride();
+      const cache_mode = selectedCacheMode();
       const res = await apiFetch("/api/preview-scope", {
         method: "POST",
-        body: JSON.stringify({ url: rawUrl, scope, custom_subpath }),
+        body: JSON.stringify({ url: rawUrl, scope, custom_subpath, cache_mode }),
       });
       if (rawUrl !== els.targetUrl.value.trim() || scope !== getSelectedScope() ||
-          custom_subpath !== customSubpathOverride()) return;
+          custom_subpath !== customSubpathOverride() || cache_mode !== selectedCacheMode()) return;
       const p = res.preview;
       if (scope === "subpath" && !state.manualSubpath) els.customSubpath.value = p.subpath_prefix;
+      if (!state.scopedTaskFolders) return;
+      state.previewCacheDir = p.cache_info?.exists ? p.cache_info.domain : "";
       els.urlMetaStrip.classList.remove("hidden");
       els.metaHost.textContent = p.entry_host;
       els.metaRegDomain.textContent = p.registrable_domain;
       els.metaSubpath.textContent = p.subpath_prefix;
       els.outputFolderPath.textContent = `output/${p.domain_dir_name}/${p.xlsx_filename || "summary.xlsx"}`;
+      if (p.cache_info?.exists) {
+        const action = cache_mode === "clear" ? "将清空" : "将续抓";
+        $("cacheStatus").textContent = `${action} ${p.domain_dir_name}（已发现 ${formatNumber(p.cache_info.discovered_urls)} 条 URL）`;
+      } else {
+        $("cacheStatus").textContent = cache_mode === "supplement"
+          ? "首次续抓会从旧缓存中恢复本范围已有的 URL。" : "将从空缓存开始。";
+      }
 
       els.rulePreviewRoot.textContent = p.scopes.root.rule;
       els.rulePreviewSubdomain.textContent = p.scopes.subdomain.rule;
@@ -292,6 +364,7 @@
     running: "抓取中",
     pausing: "正在暂停...",
     paused: "已暂停",
+    stopping: "正在停止...",
     completed: "已完成",
     stopped: "已停止",
     error: "执行出错",
@@ -303,20 +376,31 @@
     els.globalStatusBadge.className = `status-badge status-${inHistory ? "history" : state.taskStatus}`;
     els.globalStatusText.textContent = inHistory ? "历史记录" : (STATUS_TEXT_MAP[state.taskStatus] || state.taskStatus);
 
-    const isActive = ["running", "pausing", "paused"].includes(state.taskStatus);
-    els.btnStart.disabled = isActive;
+    const isActive = ["running", "pausing", "paused", "stopping"].includes(state.taskStatus);
+    const isStopping = state.taskStatus === "stopping";
+    els.btnStart.disabled = isActive || !state.scopedTaskFolders;
     const hasCache = state.viewingDomainOverview?.files.some((file) => file.name === "site_urls.db");
-    els.btnHistorySupplement.disabled = isActive || !hasCache;
-    els.btnHistoryClearRecrawl.disabled = isActive || !hasCache;
-    els.btnHistoryRegenExcel.disabled = !hasCache;
+    els.btnHistorySupplement.disabled = isActive || !hasCache || !state.scopedTaskFolders;
+    els.btnHistoryClearRecrawl.disabled = isActive || !hasCache || !state.scopedTaskFolders;
+    els.btnHistoryRegenExcel.disabled = !hasCache || state.viewingDomainOverview?.legacy_subpath_folder;
+    const isViewingActiveDir = isActive && state.latestSnapshot?.domain_dir_name === state.viewingDomain;
+    els.btnHistoryDelete.disabled = !state.viewingDomain || isViewingActiveDir;
+
     els.btnPauseResume.classList.toggle("hidden", !isActive || inHistory);
     els.btnStop.classList.toggle("hidden", !isActive || inHistory);
-    els.btnExportNow.classList.toggle("hidden", !state.taskId || inHistory);
+    els.btnExportNow.classList.toggle("hidden", !state.taskId || inHistory || isStopping);
     els.btnReturnToTask.classList.toggle("hidden", !inHistory || !state.latestSnapshot);
     els.liveStreamBadge.classList.toggle("hidden", inHistory || state.taskStatus !== "running");
     if (inHistory) return;
 
-    if (state.taskStatus === "paused") {
+    els.btnStop.disabled = isStopping;
+    els.btnStop.textContent = isStopping ? "正在停止并导出..." : "停止并导出";
+
+    if (isStopping) {
+      els.btnPauseResume.className = "btn btn-warning";
+      els.btnPauseResumeLabel.textContent = "暂停抓取";
+      els.btnPauseResume.disabled = true;
+    } else if (state.taskStatus === "paused") {
       els.btnPauseResume.className = "btn btn-success";
       els.btnPauseResumeLabel.textContent = "继续抓取";
       els.btnPauseResume.disabled = false;
@@ -329,7 +413,6 @@
       els.btnPauseResumeLabel.textContent = "暂停抓取";
       els.btnPauseResume.disabled = false;
     }
-
   }
 
   function updateStepper(phase, status) {
@@ -340,7 +423,7 @@
       el.removeAttribute("aria-current");
       if (status === "completed" || phase === "done" || idx < phaseIdx) {
         el.classList.add("done");
-      } else if (idx === phaseIdx && ["running", "pausing", "paused"].includes(status)) {
+      } else if (idx === phaseIdx && ["running", "pausing", "paused", "stopping"].includes(status)) {
         el.classList.add("active");
         el.setAttribute("aria-current", "step");
       }
@@ -362,8 +445,16 @@
     els.progressTrack.removeAttribute("aria-valuetext");
   }
 
-  function fetchStatusText(failed, incomplete) {
-    return `抓取失败 ${formatNumber(failed || 0)}` + (incomplete ? ` · JS 未完整渲染 ${formatNumber(incomplete)} 页` : "");
+  function fetchStatusText(failed, incomplete, skippedPattern) {
+    const parts = [`抓取失败 ${formatNumber(failed || 0)}`];
+    if (incomplete) parts.push(`JS 未完整渲染 ${formatNumber(incomplete)} 页`);
+    if (skippedPattern) parts.push(`模板抽样跳过 ${formatNumber(skippedPattern)}`);
+    return parts.join(" · ");
+  }
+
+  function snapshotDataKey(snap) {
+    if (!snap) return "";
+    return `${snap.task_id}:${snap.discovered_urls}:${snap.crawled_pages}:${snap.failed_pages}:${snap.status}`;
   }
 
   function renderSnapshot(snap, selectTask = false) {
@@ -391,10 +482,11 @@
       els.adapterBadge.classList.add("hidden");
     }
 
-    const pausedHint = snap.status === "paused" ? "（已暂停，可随时继续）" : "";
+    const pausedHint = snap.status === "paused" ? "（已暂停，可随时继续）" : snap.status === "stopping" ? "（正在收尾导出…）" : "";
     const cacheHint = snap.cache_mode === "new" ? "独立任务" : snap.cache_mode === "clear" ? "清除缓存重抓" : "基于缓存补充";
+    const sampleHint = snap.crawl_mode === "two_phase" && snap.detail_per_pattern > 0 ? `详情 ${snap.detail_per_pattern}/模板` : "";
     els.phaseLabelText.textContent = `${snap.phase_label}${pausedHint}`;
-    els.phaseContextText.textContent = [cacheHint, snap.scope_description].filter(Boolean).join(" · ");
+    els.phaseContextText.textContent = [cacheHint, sampleHint, snap.scope_description].filter(Boolean).join(" · ");
     updateProgress(snap.progress_pct);
     els.currentUrlText.textContent = snap.current_url || "-";
 
@@ -405,7 +497,7 @@
         : "";
     els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(snap.sitemap_urls)}${addedTxt}`;
     els.kpiCrawled.textContent = formatNumber(snap.crawled_pages);
-    els.kpiFailedSub.textContent = fetchStatusText(snap.failed_pages, snap.js_incomplete_pages);
+    els.kpiFailedSub.textContent = fetchStatusText(snap.failed_pages, snap.js_incomplete_pages, snap.skipped_by_pattern_limit);
     els.kpiStructure.textContent = formatNumber(snap.structure_urls);
     els.kpiLevelsSub.textContent = `L1: ${snap.l1_count} · L2: ${snap.l2_count} · L3: ${snap.l3_count}`;
     els.kpiDetail.textContent = formatNumber(snap.detail_urls);
@@ -430,22 +522,61 @@
     }
   }
 
-  // ---------------- Logs Rendering ----------------
+  // ---------------- Logs Rendering & Filtering ----------------
 
-  function resetLogs() {
-    els.logConsole.innerHTML = "";
-    state.logCount = 0;
-    els.tabLogCount.textContent = "0";
+  function matchesLogFilter(entry) {
+    const mode = els.logLevelFilter.value || "all";
+    const lvl = (entry.level || "INFO").toUpperCase();
+    if (mode === "warn_error" && lvl !== "WARN" && lvl !== "ERROR") return false;
+    if (mode === "stage" && lvl !== "STAGE" && lvl !== "SUCCESS") return false;
+    const kw = (els.logSearchInput.value || "").trim().toLowerCase();
+    if (kw && !`${entry.timestamp} ${lvl} ${entry.message}`.toLowerCase().includes(kw)) return false;
+    return true;
   }
 
-  function appendLogEntry(entry) {
+  function createLogNode(entry) {
     const div = document.createElement("div");
     const lvl = entry.level || "INFO";
     div.className = `log-line log-${lvl}`;
     div.innerHTML = `<span class="log-ts">[${escapeHtml(entry.timestamp)}]</span><span>[${escapeHtml(lvl)}] ${escapeHtml(entry.message)}</span>`;
-    els.logConsole.appendChild(div);
-    state.logCount += 1;
-    els.tabLogCount.textContent = String(state.logCount);
+    return div;
+  }
+
+  function renderFilteredLogs() {
+    els.logConsole.innerHTML = "";
+    const filtered = state.logEntries.filter(matchesLogFilter);
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "log-line log-INFO";
+      empty.textContent = state.logEntries.length === 0 ? "等待任务启动…" : "当前筛选条件下无匹配日志。";
+      els.logConsole.appendChild(empty);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    filtered.slice(-500).forEach((entry) => frag.appendChild(createLogNode(entry)));
+    els.logConsole.appendChild(frag);
+    if (els.autoScrollLog.checked) {
+      els.logConsole.scrollTop = els.logConsole.scrollHeight;
+    }
+  }
+
+  function resetLogs() {
+    state.logEntries = [];
+    els.logConsole.innerHTML = "";
+    els.tabLogCount.textContent = "0";
+  }
+
+  function appendLogEntry(entry) {
+    state.logEntries.push(entry);
+    if (state.logEntries.length > 600) {
+      state.logEntries.shift();
+    }
+    els.tabLogCount.textContent = String(state.logEntries.length);
+    if (!matchesLogFilter(entry)) return;
+    if (els.logConsole.children.length === 1 && els.logConsole.firstChild.textContent.includes("当前筛选条件下无匹配日志")) {
+      els.logConsole.innerHTML = "";
+    }
+    els.logConsole.appendChild(createLogNode(entry));
     if (els.logConsole.children.length > 500) {
       els.logConsole.removeChild(els.logConsole.firstChild);
     }
@@ -499,6 +630,7 @@
                   <div class="tree-bar-wrap"><div class="tree-bar-fill" style="width:${Math.min(100, l2.pct)}%"></div></div>
                   <span class="tree-counts">总 ${formatNumber(l2.total)} (结构 ${l2.structure_count} / 详细 ${l2.detail_count}) · ${l2.pct}%</span>
                   <span class="tree-pattern" title="${escapeHtml((l2.patterns || []).join(" | "))}">${escapeHtml((l2.patterns || [])[0] || "")}</span>
+                  <button class="tree-filter-btn" type="button" data-filter-l1="${escapeHtml(l1.name)}" data-filter-l2="${escapeHtml(l2.name)}">查看明细</button>
                 </div>
                 ${l3Html}
               </div>`;
@@ -526,7 +658,6 @@
 
     container.innerHTML = htmlParts.join("");
 
-    // Bind toggle & filter events
     container.querySelectorAll("[data-toggle-l1]").forEach((row) => {
       row.addEventListener("click", (e) => {
         if (!row.querySelector(".tree-disclosure") || e.target.closest("[data-filter-l1]")) return;
@@ -547,10 +678,11 @@
     container.querySelectorAll("[data-filter-l1]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        els.filterL1.value = btn.dataset.filterL1;
+        els.filterL1.value = btn.dataset.filterL1 || "";
+        els.filterL2.value = btn.dataset.filterL2 || "";
         state.page = 1;
         switchTab("urls");
-        refreshUrlsTable();
+        refreshUrlsTable(true);
       });
     });
 
@@ -581,19 +713,21 @@
         const phaseTxt = item.phase === "structure" ? "主结构" : "详细页";
         const levels = [item.l1, item.l2, item.l3].filter(Boolean).join(" / ") || "-";
         let statusHtml = `<span class="pill pill-pending">待抓</span>`;
-        if (item.http_status >= 200 && item.http_status < 400) {
+        if (item.http_status >= 200 && item.http_status < 400 && item.is_crawled !== -1) {
           statusHtml = `<span class="pill pill-ok">${item.http_status}</span>`;
         } else if (item.http_status >= 400 || item.is_crawled === -1) {
-          statusHtml = `<span class="pill pill-err">${item.http_status || "ERR"}</span>`;
+          statusHtml = `<span class="pill pill-err" title="${escapeHtml(item.error_msg || "")}">${item.http_status || "ERR"}</span>`;
         } else if (item.is_crawled === 1) {
           statusHtml = `<span class="pill pill-ok">API</span>`;
         }
+        const errBlock = item.error_msg ? `<div class="url-cell-err">失败原因：${escapeHtml(item.error_msg)}</div>` : "";
         return `
           <tr>
             <td>
               <a class="url-cell-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${escapeHtml(item.url)}</a>
               ${item.title ? `<div class="url-cell-title">${escapeHtml(item.title)}</div>` : ""}
-              <a class="url-simulate" href="/crawler-test?url=${encodeURIComponent(item.url)}">爬虫模拟</a>
+              ${errBlock}
+              <div><a class="url-simulate" href="/crawler-test?url=${encodeURIComponent(item.url)}">爬虫模拟</a></div>
             </td>
             <td>${statusHtml}</td>
             <td><span class="pill ${phaseCls}">${phaseTxt}</span></td>
@@ -610,7 +744,7 @@
 
   const FILE_DESC = {
     "summary.csv": "全站概览 + 一/二/三级栏目汇总 + URL 明细 (UTF-8-SIG)",
-    "urls.csv": "结构化全量 URL 数据表 (含层级、状态、标题)",
+    "urls.csv": "结构化全量 URL 数据表 (含层级、状态、标题、Canonical、错误)",
     "urls.txt": "纯文本去重 URL 列表（每行一个）",
     "summary.json": "结构化 JSON 统计汇总元数据",
     "structure_tree.json": "站点一级/二级/三级主结构树 JSON",
@@ -656,17 +790,20 @@
       .join("");
   }
 
-  // ---------------- Data Refresh (Live Task or Saved Domain) ----------------
+  // ---------------- Data Refresh (Active Tab & Dirty-Key Throttled) ----------------
 
-  async function refreshTree() {
+  async function refreshTree(force = false) {
     const domain = state.viewingDomain;
     const taskId = state.taskId;
     if (!domain && !taskId) return;
+    const key = domain ? `dom:${domain}` : snapshotDataKey(state.latestSnapshot);
+    if (!force && !domain && key && key === state.lastTreeDataKey) return;
     try {
       const res = await apiFetch(domain
         ? `/api/domains/${encodeURIComponent(domain)}/overview`
         : `/api/tasks/${encodeURIComponent(taskId)}/tree`);
       if (domain === state.viewingDomain && taskId === state.taskId) {
+        state.lastTreeDataKey = key;
         renderStructureTree(res.tree);
       }
     } catch (_) {
@@ -674,7 +811,7 @@
     }
   }
 
-  async function refreshUrlsTable() {
+  async function refreshUrlsTable(force = false) {
     const domain = state.viewingDomain;
     const taskId = state.taskId;
     if (!domain && !taskId) return;
@@ -683,15 +820,20 @@
       page: String(page),
       page_size: String(state.pageSize),
       search: els.filterSearch.value.trim(),
+      crawl_state: els.filterCrawlState.value,
       phase: els.filterPhase.value,
       page_type: els.filterPageType.value,
       l1: els.filterL1.value.trim(),
+      l2: els.filterL2.value.trim(),
     });
+    const key = (domain ? `dom:${domain}` : snapshotDataKey(state.latestSnapshot)) + "|" + params.toString();
+    if (!force && !domain && key === state.lastUrlsDataKey) return;
     try {
       const res = await apiFetch(domain
         ? `/api/domains/${encodeURIComponent(domain)}/urls?${params}`
         : `/api/tasks/${encodeURIComponent(taskId)}/urls?${params}`);
       if (domain === state.viewingDomain && taskId === state.taskId && page === state.page) {
+        state.lastUrlsDataKey = key;
         renderUrlsTable(res);
       }
     } catch (_) {
@@ -708,10 +850,14 @@
         res.domains
           .map(
             (d) =>
-              `<option value="${escapeHtml(d.domain)}">${escapeHtml(d.entry_url || d.domain)} · ${escapeHtml(d.exported_at || d.domain)} · ${formatNumber(d.total_unique_urls)} URLs</option>`
+              `<option value="${escapeHtml(d.domain)}">${d.legacy_subpath_folder ? "旧域名归档 · " : ""}${escapeHtml(d.entry_url || d.domain)} · ${escapeHtml(d.exported_at || d.domain)} · ${formatNumber(d.total_unique_urls)} URLs</option>`
           )
           .join("");
-      if (currentVal) els.domainHistorySelect.value = currentVal;
+      if (currentVal && res.domains.some((d) => d.domain === currentVal)) {
+        els.domainHistorySelect.value = currentVal;
+      } else {
+        els.domainHistorySelect.value = "";
+      }
     } catch (_) {
       // ignore
     }
@@ -731,15 +877,19 @@
   function connectTaskStream(taskId) {
     disconnectStream();
     state.taskId = taskId;
+    state.lastTreeDataKey = "";
+    state.lastUrlsDataKey = "";
 
-    // Periodic refresh of structure tree & paginated URL table while task is active
+    // Only refresh the currently visible result tab when counts actually change
     state.refreshTimer = setInterval(() => {
-      if (!els.autoRefreshResults.checked) return;
-      if (["running", "pausing"].includes(state.taskStatus)) {
-        refreshTree();
-        refreshUrlsTable();
+      if (!els.autoRefreshResults.checked || state.viewingDomain) return;
+      if (!["running", "pausing", "stopping"].includes(state.taskStatus)) return;
+      if (state.activeTab === "tree") {
+        refreshTree(false);
+      } else if (state.activeTab === "urls") {
+        refreshUrlsTable(false);
       }
-    }, 1800);
+    }, 2200);
 
     if (window.EventSource) {
       const es = new EventSource(`/api/tasks/${encodeURIComponent(taskId)}/stream`);
@@ -749,8 +899,8 @@
         const snap = JSON.parse(ev.data);
         renderSnapshot(snap);
         if (["completed", "stopped", "error"].includes(snap.status)) {
-          refreshTree();
-          refreshUrlsTable();
+          refreshTree(true);
+          refreshUrlsTable(true);
           refreshDomainHistory();
           updateScopePreview();
           disconnectStream();
@@ -760,7 +910,9 @@
       es.addEventListener("logs_init", (ev) => {
         const payload = JSON.parse(ev.data);
         resetLogs();
-        (payload.logs || []).forEach(appendLogEntry);
+        (payload.logs || []).forEach((item) => state.logEntries.push(item));
+        els.tabLogCount.textContent = String(state.logEntries.length);
+        renderFilteredLogs();
       });
 
       es.addEventListener("log", (ev) => {
@@ -772,7 +924,6 @@
           disconnectStream();
           return;
         }
-        // Fallback polling if SSE connection drops
         es.close();
         state.sse = null;
         startFallbackPolling(taskId);
@@ -789,8 +940,8 @@
         const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/status`);
         renderSnapshot(res.task);
         if (["completed", "stopped", "error"].includes(res.task.status)) {
-          refreshTree();
-          refreshUrlsTable();
+          refreshTree(true);
+          refreshUrlsTable(true);
           refreshDomainHistory();
           updateScopePreview();
           disconnectStream();
@@ -798,13 +949,13 @@
       } catch (_) {
         // ignore transient poll error
       }
-    }, 1200);
+    }, 1500);
   }
 
   // ---------------- Task Actions ----------------
 
-  async function handleStart(cacheMode = "new", cacheDir = "") {
-    if (els.btnStart.disabled) return;
+  async function handleStart(cacheMode = selectedCacheMode(), cacheDir = "") {
+    if (els.btnStart.disabled || !state.scopedTaskFolders) return;
     const url = els.targetUrl.value.trim();
     if (!url) {
       showToast("请先输入目标网站 URL", "error");
@@ -812,19 +963,24 @@
       return;
     }
 
+    const crawlMode = els.crawlMode.value;
+    const detailPerPattern = crawlMode === "two_phase" ? Math.max(0, Number(els.detailPerPattern.value || 0)) : 0;
+
     const payload = {
       url,
       scope: getSelectedScope(),
       custom_subpath: getSelectedScope() === "subpath" ? els.customSubpath.value.trim() : "",
-      cache_dir: cacheDir,
-      crawl_mode: els.crawlMode.value,
+      cache_dir: cacheDir || (cacheMode !== "new" ? state.previewCacheDir : ""),
+      crawl_mode: crawlMode,
       structure_max_depth: Number(els.structureMaxDepth.value || 2),
       max_depth: Number(els.maxDepth.value || 5),
       max_pages: Number(els.maxPages.value || 0),
+      detail_per_pattern: detailPerPattern,
       workers: Number(els.workers.value || 6),
-      delay: Number(els.delay.value || 0.2),
+      delay: state.config?.default_delay ?? 0.2,
       use_sitemap: els.useSitemap.checked,
       discover_js_links: els.discoverJsLinks.checked,
+      js_render_mode: els.discoverJsLinks.checked ? els.jsRenderMode.value : "off",
       ignore_query_params: els.ignoreQuery.checked,
       respect_robots: els.respectRobots.checked,
       enable_site_adapters: els.enableAdapters.checked,
@@ -845,8 +1001,8 @@
       });
       renderSnapshot(res.task, true);
       connectTaskStream(res.task.task_id);
-      refreshTree();
-      refreshUrlsTable();
+      refreshTree(true);
+      refreshUrlsTable(true);
       const modeZh = cacheMode === "new" ? "独立任务" : cacheMode === "clear" ? "清除缓存重抓" : "基于缓存补充抓取";
       showToast(`任务已启动（${modeZh}）！报告：output/${res.task.domain_dir_name}/${res.task.xlsx_filename || ""}`, "success");
     } catch (err) {
@@ -856,7 +1012,7 @@
   }
 
   async function handlePauseOrResume() {
-    if (!state.taskId) return;
+    if (!state.taskId || state.taskStatus === "stopping") return;
     try {
       if (state.taskStatus === "paused") {
         const res = await apiFetch(`/api/tasks/${encodeURIComponent(state.taskId)}/resume`, { method: "POST" });
@@ -873,12 +1029,14 @@
   }
 
   async function handleStop() {
-    if (!state.taskId) return;
+    if (!state.taskId || state.taskStatus === "stopping") return;
     try {
+      els.btnStop.disabled = true;
       const res = await apiFetch(`/api/tasks/${encodeURIComponent(state.taskId)}/stop`, { method: "POST" });
       renderSnapshot(res.task);
       showToast("正在停止并导出已采集的全部结果...", "info");
     } catch (err) {
+      updateControlButtons(state.taskStatus);
       showToast(err.message, "error");
     }
   }
@@ -919,11 +1077,12 @@
       els.adapterBadge.textContent = sum.adapter_name ? `适配器: ${sum.adapter_name}` : "";
       els.logHint.textContent = "历史站点的完整日志可在「导出文件」中下载 crawl.log。此处显示当前任务的实时日志。";
 
-      // Show history quick-action bar for Supplement / Clear-Recrawl / Regenerate Excel
       els.historyActionBar.classList.remove("hidden");
       els.historyActionTitle.textContent = `已爬取站点：${domain}（缓存 ${formatNumber(st.discovered_urls || sum.total_unique_urls || 0)} 条 URL）`;
       const scopeLabels = { root: "根目录", subdomain: "跨子域名", subpath: "子目录" };
-      els.historyActionDesc.textContent = `${entryUrl} · ${scopeLabels[savedScope] || savedScope}`;
+      els.historyActionDesc.textContent = res.legacy_subpath_folder
+        ? `${entryUrl} · 旧域名归档，续抓和重抓将使用对应的子目录任务。`
+        : `${entryUrl} · ${scopeLabels[savedScope] || savedScope}`;
 
       els.viewingDomainTag.classList.remove("hidden");
       els.viewingDomainTag.textContent = `output/${domain}/`;
@@ -937,7 +1096,11 @@
       els.kpiDiscovered.textContent = formatNumber(st.discovered_urls || sum.total_unique_urls || 0);
       els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(st.sitemap_urls || 0)}`;
       els.kpiCrawled.textContent = formatNumber(st.crawled_pages || sum.crawled_pages || 0);
-      els.kpiFailedSub.textContent = fetchStatusText(st.failed_pages, sum.js_incomplete_pages);
+      els.kpiFailedSub.textContent = fetchStatusText(
+        st.failed_pages,
+        sum.js_incomplete_pages,
+        st.skipped_by_pattern_limit || sum.skipped_by_pattern_limit
+      );
       els.kpiStructure.textContent = formatNumber(st.structure_urls || sum.structure_urls || 0);
       els.kpiLevelsSub.textContent = `L1: ${st.l1_count || sum.l1_count || 0} · L2: ${st.l2_count || sum.l2_count || 0} · L3: ${st.l3_count || sum.l3_count || 0}`;
       els.kpiDetail.textContent = formatNumber(st.detail_urls || sum.detail_urls || 0);
@@ -957,7 +1120,7 @@
         preferredXlsx: sum.xlsx_filename || "",
         totalUrls: st.discovered_urls || sum.total_unique_urls || 0,
       });
-      await refreshUrlsTable();
+      await refreshUrlsTable(true);
       showToast(`已加载单域名目录 output/${domain}/`, "info", 3000);
     } catch (err) {
       showToast(err.message, "error");
@@ -966,14 +1129,23 @@
 
   function returnToCurrentTask() {
     if (!state.latestSnapshot) {
-      els.domainHistorySelect.value = state.viewingDomain || "";
+      state.viewingDomain = null;
+      state.viewingDomainOverview = null;
+      els.domainHistorySelect.value = "";
+      els.historyActionBar.classList.add("hidden");
+      els.resultDownloadBanner.classList.add("hidden");
+      els.viewingDomainTag.classList.add("hidden");
+      els.structureTreeContainer.innerHTML = '<div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div>';
+      els.urlsTableBody.innerHTML = '<tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr>';
+      els.filesGrid.innerHTML = '<div class="empty-state">任务暂停、完成或手动导出后，可在这里下载文件。</div>';
+      updateControlButtons("idle");
       return;
     }
     state.page = 1;
     state.expandedL1.clear();
     renderSnapshot(state.latestSnapshot, true);
-    refreshTree();
-    refreshUrlsTable();
+    refreshTree(true);
+    refreshUrlsTable(true);
   }
 
   async function triggerHistoryCrawl(cacheMode) {
@@ -1009,9 +1181,57 @@
     }
   }
 
+  async function handleHistoryDelete() {
+    const domain = state.viewingDomain;
+    if (!domain) return;
+    if (!window.confirm(`确认永久删除历史任务目录 output/${domain}/ 及其全部数据库和导出报告？此操作不可撤销。`)) {
+      return;
+    }
+    try {
+      els.btnHistoryDelete.disabled = true;
+      await apiFetch(`/api/domains/${encodeURIComponent(domain)}`, { method: "DELETE" });
+      if (state.latestSnapshot?.domain_dir_name === domain) {
+        state.latestSnapshot = null;
+        state.taskId = null;
+      }
+      await refreshDomainHistory();
+      returnToCurrentTask();
+      updateScopePreview();
+      showToast(`已删除历史任务目录 output/${domain}/`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+      updateControlButtons(state.taskStatus);
+    }
+  }
+
+  async function handleAuthLogin() {
+    const token = (els.authTokenInput.value || "").trim();
+    if (!token) {
+      showToast("请输入访问令牌", "error");
+      els.authTokenInput.focus();
+      return;
+    }
+    try {
+      els.btnAuthLogin.disabled = true;
+      await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      });
+      els.authTokenInput.value = "";
+      els.authBanner.classList.add("hidden");
+      showToast("身份验证成功", "success");
+      await loadInitialData();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      els.btnAuthLogin.disabled = false;
+    }
+  }
+
   // ---------------- Tabs & Event Bindings ----------------
 
   function switchTab(tabName) {
+    state.activeTab = tabName;
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const selected = btn.dataset.tab === tabName;
       btn.classList.toggle("active", selected);
@@ -1024,20 +1244,45 @@
       panel.classList.toggle("active", selected);
       panel.hidden = !selected;
     });
+    if (tabName === "tree") {
+      refreshTree(false);
+    } else if (tabName === "urls") {
+      refreshUrlsTable(false);
+    }
   }
 
   function bindEvents() {
+    els.btnAuthLogin.addEventListener("click", handleAuthLogin);
+    els.authTokenInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleAuthLogin();
+    });
+
     document.querySelectorAll('input[name="crawlScope"]').forEach((radio) => {
       radio.addEventListener("change", () => setSelectedScope(radio.value));
     });
 
+    els.crawlMode.addEventListener("change", syncDetailPerPatternField);
+    els.detailPerPattern.addEventListener("input", () => {
+      if (!els.detailPerPattern.disabled) {
+        const val = Number(els.detailPerPattern.value);
+        if (!Number.isNaN(val) && val >= 0) {
+          state.savedDetailPerPattern = val;
+        }
+      }
+      updateSettingsSummary();
+    });
+    els.discoverJsLinks.addEventListener("change", syncJsRenderModeField);
     els.workers.addEventListener("input", updateSettingsSummary);
+    document.querySelectorAll('input[name="cacheMode"]').forEach((radio) => {
+      radio.addEventListener("change", scheduleScopePreview);
+    });
     els.maxPages.addEventListener("input", updateSettingsSummary);
 
     // History quick action buttons
     els.btnHistorySupplement.addEventListener("click", () => triggerHistoryCrawl("supplement"));
     els.btnHistoryClearRecrawl.addEventListener("click", () => triggerHistoryCrawl("clear"));
     els.btnHistoryRegenExcel.addEventListener("click", handleHistoryRegenExcel);
+    els.btnHistoryDelete.addEventListener("click", handleHistoryDelete);
     els.btnJumpToFiles.addEventListener("click", () => switchTab("files"));
 
     els.targetUrl.addEventListener("input", () => {
@@ -1061,8 +1306,8 @@
     els.btnExportNow.addEventListener("click", handleExportNow);
     els.btnReturnToTask.addEventListener("click", returnToCurrentTask);
     els.btnManualRefresh.addEventListener("click", () => {
-      refreshTree();
-      refreshUrlsTable();
+      refreshTree(true);
+      refreshUrlsTable(true);
       refreshDomainHistory();
     });
 
@@ -1111,51 +1356,67 @@
       clearTimeout(filterDebounce);
       filterDebounce = setTimeout(() => {
         state.page = 1;
-        refreshUrlsTable();
+        refreshUrlsTable(true);
       }, 220);
     };
     els.filterSearch.addEventListener("input", onFilterChange);
     els.filterL1.addEventListener("input", onFilterChange);
+    els.filterL2.addEventListener("input", onFilterChange);
+    els.filterCrawlState.addEventListener("change", () => {
+      state.page = 1;
+      refreshUrlsTable(true);
+    });
     els.filterPhase.addEventListener("change", () => {
       state.page = 1;
-      refreshUrlsTable();
+      refreshUrlsTable(true);
     });
     els.filterPageType.addEventListener("change", () => {
       state.page = 1;
-      refreshUrlsTable();
+      refreshUrlsTable(true);
     });
     els.btnFilterClear.addEventListener("click", () => {
       els.filterSearch.value = "";
+      els.filterCrawlState.value = "";
       els.filterPhase.value = "";
       els.filterPageType.value = "";
       els.filterL1.value = "";
+      els.filterL2.value = "";
       state.page = 1;
-      refreshUrlsTable();
+      refreshUrlsTable(true);
     });
 
     els.btnPrevPage.addEventListener("click", () => {
       if (state.page > 1) {
         state.page -= 1;
-        refreshUrlsTable();
+        refreshUrlsTable(true);
       }
     });
     els.btnNextPage.addEventListener("click", () => {
       const totalPages = Math.max(1, Math.ceil(state.totalUrls / state.pageSize));
       if (state.page < totalPages) {
         state.page += 1;
-        refreshUrlsTable();
+        refreshUrlsTable(true);
       }
     });
+
+    // Log filters
+    els.logLevelFilter.addEventListener("change", renderFilteredLogs);
+    els.logSearchInput.addEventListener("input", renderFilteredLogs);
   }
 
   // ---------------- Boot ----------------
 
-  async function init() {
-    bindEvents();
+  async function loadInitialData() {
     try {
       const data = await apiFetch("/api/config");
       const cfg = data.config;
       state.config = cfg;
+      state.scopedTaskFolders = data.scoped_task_folders === true;
+      els.authBanner.classList.add("hidden");
+      if (!state.scopedTaskFolders) {
+        $("cacheStatus").textContent = "当前服务仍使用旧目录规则。请先结束当前任务，在项目目录执行 ./deploy.sh restart 后刷新。";
+      }
+      updateControlButtons(state.taskStatus);
 
       // Apply .env defaults
       setSelectedScope(cfg.default_scope || "subpath");
@@ -1163,20 +1424,28 @@
       els.structureMaxDepth.value = cfg.structure_max_depth ?? 2;
       els.maxDepth.value = cfg.default_max_depth ?? 5;
       els.maxPages.value = cfg.default_max_pages ?? 2000;
+      state.savedDetailPerPattern = cfg.default_detail_per_pattern ?? 10;
       els.workers.value = cfg.default_workers ?? 6;
-      els.delay.value = cfg.default_delay ?? 0.2;
-      updateSettingsSummary();
+      syncDetailPerPatternField();
+
       els.useSitemap.checked = Boolean(cfg.use_sitemap);
       els.discoverJsLinks.checked = cfg.discover_js_links !== false;
+      const modeOpt = ["auto", "structure_only", "all"].includes(cfg.js_render_mode) ? cfg.js_render_mode : "auto";
+      els.jsRenderMode.value = modeOpt;
+      syncJsRenderModeField();
+
       els.ignoreQuery.checked = Boolean(cfg.ignore_query_params);
       els.respectRobots.checked = Boolean(cfg.respect_robots);
       els.enableAdapters.checked = Boolean(cfg.enable_site_adapters);
       els.splitSubdomains.checked = Boolean(cfg.split_subdomain_output);
 
-      // Populate saved domain history
+      if (Array.isArray(data.adapters) && data.adapters.length > 0) {
+        const names = data.adapters.map((a) => a.display_name || a.name).join("、");
+        els.adapterSwitchText.textContent = `启用内置站点适配器（${names}）`;
+      }
+
       await refreshDomainHistory();
 
-      // Re-attach to active task if page was refreshed mid-crawl
       if (data.active_task) {
         els.targetUrl.value = data.active_task.url || "";
         els.customSubpath.value = data.active_task.scope === "subpath" ? data.active_task.subpath_prefix || "" : "";
@@ -1184,12 +1453,17 @@
         setSelectedScope(data.active_task.scope || cfg.default_scope);
         renderSnapshot(data.active_task);
         connectTaskStream(data.active_task.task_id);
-        refreshTree();
-        refreshUrlsTable();
+        refreshTree(true);
+        refreshUrlsTable(true);
       }
     } catch (err) {
       showToast(`初始化配置失败：${err.message}`, "error");
     }
+  }
+
+  function init() {
+    bindEvents();
+    loadInitialData();
   }
 
   init();

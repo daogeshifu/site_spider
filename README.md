@@ -47,7 +47,7 @@ flowchart LR
 ### 运行模式与缓存策略
 
 - **抓取模式 (`--mode`)**：`two_phase`（先主结构再详细，默认）｜`structure_only`（仅抓主结构）｜`sitemap_only`（Sitemap + 主结构）
-- **缓存策略 (`--cache-mode`)**：`supplement`（保留匹配任务的缓存、续跑队列、重扫新增并重建汇总表，CLI 默认）｜`clear`（清空匹配任务的库与旧报表，从零重抓）｜`new`（新建独立任务，Web 默认）
+- **缓存策略 (`--cache-mode`)**：`supplement`（保留匹配任务的缓存、续跑队列、重扫新增并重建汇总表，工作台和 CLI 默认）｜`clear`（清空匹配任务的库与旧报表，从零重抓）｜`new`（新建独立任务）
 
 ---
 
@@ -65,12 +65,14 @@ python3 -m pip install -r requirements.txt
 ### 2. 启动 Web 工作台
 
 ```bash
-# 方式一：后台部署脚本启动（推荐，自动初始化 .env 并做健康检查）
-./desploy.sh start
+# 方式一：后台部署脚本启动（推荐，自动初始化 .env 并通过 /healthz 做健康检查）
+./deploy.sh start
 
 # 方式二：前台直接运行并自动打开浏览器
 python3 run.py --open
 ```
+
+> 兼容提示：旧版 `./desploy.sh` 命令仍保留并自动转发至 `./deploy.sh`。
 
 启动后访问 **`http://127.0.0.1:8765/`** 即可在界面输入目标 URL、预览匹配规则与输出路径，并实时监控抓取过程。
 
@@ -78,11 +80,14 @@ python3 run.py --open
 
 ## 使用指南
 
-### 全站抓取的 JS 链接发现
+### 全站抓取的 JS 链接发现与详情页抽样
 
-「高级设置 → 发现 JS 异步链接与分类卡片」默认开启。爬虫先从 HTML 的组件配置中提取分类卡片的跳转地址，再用 Chromium 执行页面脚本、等待异步内容并滚动触发懒加载。对没有普通链接的分类卡片，系统在隔离页面中识别新窗口、当前页导航和前端路由的目标地址，并按任务的目录、深度与 URL 去重规则继续抓取。URL 明细的来源列分别用 `component_link`、`rendered_link` 和 `card_navigation` 标记组件配置、渲染后的链接和卡片跳转。
+「高级设置」内置了以下核心控制项：
 
-例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」后，路径前缀会自动填入 `/de/offer/`，也可以手动修改。点击「开始抓取」会创建独立任务。如需补抓，在「历史记录」中选择原任务，点击「增量补抓」。CLI 可用 `--js-links` 或 `--no-js-links` 覆盖默认值，环境变量为 `DISCOVER_JS_LINKS`。执行页面脚本需要 Playwright 和 Chromium。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接。运行概览会单独显示 JS 未完整渲染的页数。
+- **详情页数量（按 URL 模板抽样）**：在「先抓主结构，再抓详情 (`two_phase`)」模式下，默认对每种泛化 URL 模板（如 `/blog/{year}/{slug}.html`）最多抓取 `10` 条代表详情页（填 `0` 表示不限制）；切换为「仅抓主结构」或「Sitemap 与主结构入口」时自动置为 `0` 并置灰提示「不适用」。请求礼貌间隔默认固定为 `0.2s`（并自动支持 `Retry-After` 与 `Crawl-delay` 自适应退避，如需调整可通过 `.env` 的 `DEFAULT_DELAY` 或 CLI `--delay` 设置）。
+- **发现 JS 异步链接与分类卡片（默认开启）**：爬虫先从 HTML 组件配置中提取分类卡片跳转地址，再按 **JS 渲染策略**（默认 `auto`：覆盖全部主结构页 + SPA/低静态链接动态页；也可切换为 `structure_only` 仅主结构或 `all` 全部含脚本页）复用单 Chromium 会话执行页面脚本并探测卡片导航。URL 明细来源列分别用 `component_link`、`rendered_link` 和 `card_navigation` 标记。
+
+例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」后，路径前缀会自动填入 `/de/offer/`，也可以手动修改。在「缓存策略」中可选择「续抓」「清空重抓」或「新建任务」。CLI 可用 `--detail-per-pattern`、`--js-links` / `--no-js-links`、`--js-render-mode` 覆盖默认值。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接，运行概览会单独显示 JS 未完整渲染的页数。
 
 ### 单页爬虫模拟
 
@@ -96,35 +101,35 @@ python3 -m playwright install chromium
 
 原始 HTTP 抓取仅需 Python 标准库。渲染运行时不可用时，结果页会显示原因并保留原始抓取证据。
 
-### 服务部署管理 (`desploy.sh`)
+### 服务部署管理 (`deploy.sh`)
 
 #### Docker 线上部署（推荐）
 
-内置 [`Dockerfile`](Dockerfile) 与 [`docker-compose.yml`](docker-compose.yml)，默认打包 `openpyxl` 与 Playwright Chromium Headless Shell，自动挂载 `output/` 持久化抓取数据与 SQLite 缓存：
+内置 [`Dockerfile`](Dockerfile) 与 [`docker-compose.yml`](docker-compose.yml)，以非特权用户 `spider` 运行，默认打包 `openpyxl` 与 Playwright Chromium Headless Shell，通过零 I/O 的 `/healthz` 接口做健康检查，自动挂载 `output/` 持久化抓取数据与 SQLite 缓存：
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `./desploy.sh docker start` | 构建镜像并后台启动容器（自动初始化 `.env` 与 `output/` 并执行健康检查） |
-| `./desploy.sh docker restart` | 代码或 `.env` 更新后重建镜像并强制重启容器（利用层缓存，仅改业务代码秒级更新；加 `--no-build` 可跳过构建） |
-| `./desploy.sh docker deploy [branch]` | 一键线上发布：拉取最新 Git 代码 → 重建镜像 → 重启容器（别名 `update`） |
-| `./desploy.sh docker status` | 查看容器运行状态、端口映射、镜像信息与 HTTP 健康检查 |
-| `./desploy.sh docker logs [n]` | 查看最近 `n` 行或实时跟踪容器日志 |
-| `./desploy.sh docker stop` / `down` | 停止容器，或停止并移除容器与网络（保留宿主机 `output/` 数据） |
-| `./desploy.sh docker build [--no-cache]` | 单独构建或无缓存重建镜像 |
+| `./deploy.sh docker start` | 构建镜像并后台启动容器（自动初始化 `.env` 与 `output/` 并执行 `/healthz` 健康检查） |
+| `./deploy.sh docker restart` | 代码或 `.env` 更新后重建镜像并强制重启容器（利用层缓存，仅改业务代码秒级更新；加 `--no-build` 可跳过构建） |
+| `./deploy.sh docker deploy [branch]` | 一键线上发布：拉取最新 Git 代码 → 重建镜像 → 重启容器（别名 `update`） |
+| `./deploy.sh docker status` | 查看容器运行状态、端口映射、镜像信息与 HTTP 健康检查 |
+| `./deploy.sh docker logs [n]` | 查看最近 `n` 行或实时跟踪容器日志 |
+| `./deploy.sh docker stop` / `down` | 停止容器，或停止并移除容器与网络（保留宿主机 `output/` 数据） |
+| `./deploy.sh docker build [--no-cache]` | 单独构建或无缓存重建镜像 |
 
 > [!TIP]
-> 如服务器内存较小或不需要 JS 渲染对比，可通过 `INSTALL_PLAYWRIGHT=false ./desploy.sh docker start` 构建轻量镜像；国内服务器可在 `.env` 中配置 `PIP_INDEX_URL` 与 `PLAYWRIGHT_DOWNLOAD_HOST` 加速构建。
+> 如服务器内存较小或不需要 JS 渲染对比，可通过 `INSTALL_PLAYWRIGHT=false ./deploy.sh docker start` 构建轻量镜像；公网线上部署建议在 `.env` 中配置 `APP_AUTH_TOKEN` 启用访问鉴权（非本机监听时默认自动开启 SSRF 内网地址拦截）。
 
 #### 宿主机直接进程部署
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `./desploy.sh start` | 后台启动服务（缺少 `.env` 时自动从 `.env.example` 生成） |
-| `./desploy.sh status` | 查看进程 PID、运行时长与 HTTP 健康状态 |
-| `./desploy.sh restart` / `stop` | 重启或优雅停止服务 |
-| `./desploy.sh pull [branch]` | 拉取最新 Git 代码 |
-| `./desploy.sh deploy [branch]` | 一键发布：拉取代码 → 更新依赖（`INSTALL_DEPS=1`）→ 重启服务 |
-| `./desploy.sh logs [n]` | 查看最近 `n` 行或实时跟踪服务日志 |
+| `./deploy.sh start` | 后台启动服务（缺少 `.env` 时自动从 `.env.example` 生成） |
+| `./deploy.sh status` | 查看进程 PID、运行时长与 `/healthz` 健康状态 |
+| `./deploy.sh restart` / `stop` | 重启或优雅停止服务（自动保存活跃任务并释放浏览器） |
+| `./deploy.sh pull [branch]` | 拉取最新 Git 代码 |
+| `./deploy.sh deploy [branch]` | 一键发布：拉取代码 → 更新依赖（`INSTALL_DEPS=1`）→ 重启服务 |
+| `./deploy.sh logs [n]` | 查看最近 `n` 行或实时跟踪服务日志 |
 
 ### 命令行模式 (`run.py crawl`)
 
@@ -152,21 +157,27 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 | `--subpath` | `subpath` 模式下手动指定路径前缀 |
 | `--mode` | 抓取模式：`two_phase` \| `structure_only` \| `sitemap_only` |
 | `--structure-depth` / `--max-depth` | 阶段一主结构最大深度 / 阶段二全量最大深度 |
-| `--max-pages` | 最大抓取页面数（`0` 表示不限制） |
-| `--workers` / `--delay` | 并发线程数 / 请求礼貌延时（秒） |
+| `--max-pages` / `--detail-per-pattern` | 最大抓取页面数（`0` 不限）/ `two_phase` 模式每模板详情页抽样上限（默认 `10`，`0` 不限） |
+| `--workers` / `--delay` | 并发线程数 / 请求礼貌延时（秒，默认 `0.2`） |
+| `--js-links` / `--js-render-mode` | 启停 JS 发现 / 渲染策略 `auto` \| `structure_only` \| `all` \| `off` |
 | `--cache-mode` / `--reset` | 缓存策略 `new` \| `supplement` \| `clear`（`--reset` 等同于 `clear`） |
-| `--no-sitemap` / `--respect-robots` | 禁用 Sitemap 解析 / 严格遵守 `robots.txt` |
+| `--no-sitemap` / `--respect-robots` | 禁用 Sitemap 解析 / 严格遵守多主机 `robots.txt` 与 `Crawl-delay` |
 | `--ignore-query` / `--no-adapters` | 忽略查询参数 / 禁用内置站点适配器 |
+| `--output-dir` / `--proxy` / `--no-verify-ssl` | 覆盖输出目录 / HTTP(S) 代理 / 跳过 SSL 校验 |
 
 #### `.env` 核心配置（完整字段见 [`.env.example`](.env.example)）
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8765` | Web 服务监听地址与端口 |
+| `APP_AUTH_TOKEN` | 空 | 可选访问令牌（非空时启用接口鉴权与登录验证） |
+| `ALLOW_PRIVATE_NETWORK` | `auto` | 主爬虫内网防护（本机监听放行，`0.0.0.0` 默认拦截） |
 | `OUTPUT_DIR` | `./output` | 抓取结果根目录 |
 | `SPLIT_SUBDOMAIN_OUTPUT` | `true` | 跨子域名模式按单个域名拆分输出文件夹 |
 | `EXPORT_XLSX` | `true` | 生成多 Sheet 图表 Excel（需安装 `openpyxl`） |
 | `DEFAULT_SCOPE` / `DEFAULT_CRAWL_MODE` | `subpath` / `two_phase` | Web 界面与 CLI 的默认范围及模式 |
+| `DEFAULT_DETAIL_PER_PATTERN` | `10` | `two_phase` 模式下每种 URL 模板默认抽样详情数 |
+| `JS_RENDER_MODE` | `auto` | JS 渲染策略（`auto` \| `structure_only` \| `all` \| `off`） |
 | `DEFAULT_WORKERS` / `DEFAULT_DELAY` | `6` / `0.2` | 默认并发数与礼貌请求间隔（秒） |
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 可选 HTTP/HTTPS 代理地址 |
 
@@ -176,9 +187,9 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 
 ## 输出产物
 
-Web 每次点击「开始抓取」都会创建独立的 `output/<任务目录>/`。目录名包含域名、路径或范围以及唯一后缀。同一网址也可以有多份独立记录。历史任务的增量补抓、清空重抓和重新生成 Excel 均使用选中任务的原目录。跨子域名导出的分站报表保存在任务内的 `subdomains/<host>/`。旧版域名目录仍可从历史记录打开。
+子目录按域名与完整有效路径分开存放，如 `output/consumer.huawei.com-mx-community/`、`output/consumer.huawei.com-de-community/` 和 `output/consumer.huawei.com-de-offer/`。同一范围选择「新建任务」可创建带唯一后缀的新目录。首次「续抓」支持从旧域名库复制范围内的 URL 与队列；「清空重抓」只清理匹配的独立任务。历史记录中的旧域名归档仍可下载。跨子域名导出的分站报表保存在任务内的 `subdomains/<host>/`。旧版域名目录仍可从历史记录打开。
 
-CLI 使用 `--cache-mode new` 新建任务，使用 `--cache-dir <任务目录名>` 指定补抓或重抓的任务。CLI 的增量或重抓模式省略目录时，匹配入口网址、范围和有效路径前缀，选取最近创建的匹配任务。
+CLI 使用 `--cache-mode new` 新建任务，使用 `--cache-dir <任务目录名>` 指定补抓或重抓的任务。CLI 的增量或重抓模式省略目录时，子目录模式按协议、主机和有效路径前缀匹配，选取最近的匹配任务。
 
 | 文件 | 格式 | 说明 |
 | :--- | :--- | :--- |
@@ -197,31 +208,47 @@ CLI 使用 `--cache-mode new` 新建任务，使用 `--cache-dir <任务目录�
 
 ```text
 site_spider/
-├── run.py                      # 统一启动入口（Web 工作台 & CLI）
-├── desploy.sh                  # 宿主机与 Docker 双模式部署、启停与巡检脚本
-├── Dockerfile                  # 生产镜像构建文件（支持可选 Playwright Chromium）
+├── run.py                      # 统一启动入口（Web 工作台 & CLI，支持优雅停机）
+├── deploy.sh                   # 宿主机与 Docker 双模式部署脚本（desploy.sh 保留兼容转发）
+├── Dockerfile                  # 生产镜像构建文件（非 root 用户 + /healthz 健康检查）
 ├── docker-compose.yml          # Docker Compose 服务编排、卷挂载与健康检查
-├── .dockerignore               # Docker 构建上下文忽略规则
+├── pyproject.toml              # 项目元数据与 Ruff Lint 规范
 ├── .env.example                # 环境配置模板
 ├── requirements.txt            # 可选增强依赖（openpyxl、Playwright）
-├── tests/
-│   └── test_site_spider.py     # 单元测试与端到端集成测试
+├── legacy/                     # 早期独立脚本归档目录
+├── tests/                      # 单元、回归与端到端测试套件
+│   ├── test_site_spider.py
+│   ├── test_crawler_simulation.py
+│   ├── test_link_discovery.py
+│   ├── test_huawei_community.py
+│   └── test_improvements.py
 └── site_spider/                # 核心 Python 包
     ├── config.py               # .env 配置加载与 AppConfig
     ├── models.py               # 请求参数与实时状态快照模型
-    ├── scope.py                # URL 规范化、范围判定与模板提取
-    ├── http_client.py          # 弹性 HTTP 客户端（重试 / 代理 / 可中断休眠）
-    ├── parser.py               # HTML 导航链接、robots.txt 与递归 Sitemap 解析
-    ├── storage.py              # 线程安全 SQLite 存储与持久化队列
-    ├── crawler.py              # 两阶段可暂停通用爬虫核心引擎
-    ├── exporter.py             # 单域名多格式报告与图表 Excel 导出器
-    ├── task_manager.py         # 任务调度、SSE 实时广播与历史站点管理
-    ├── adapters/
-    │   └── huawei_community.py # 华为消费者社区 SGW API 适配器
-    └── web/
-        ├── server.py           # 多线程 HTTP / REST API / SSE 服务
-        ├── templates/          # index.html 工作台页面
-        └── static/             # style.css / app.js / icons.svg
+    ├── scope.py                # URL 规范化、范围判定、模板提取与动态段折叠
+    ├── http_client.py          # Keep-Alive 弹性 HTTP 客户端（SSRF 防护 / 有界解压 / Retry-After）
+    ├── parser.py               # HTML 导航与组件解析、RFC robots 与有界 Sitemap 解析
+    ├── discovery.py / .js      # 隔离浏览器 JS 链接与分类卡片导航发现
+    ├── storage.py              # 线程安全 SQLite（只读历史模式、批量写入、SQL 结构树聚合）
+    ├── task_output.py          # 独立任务目录解析与历史缓存匹配
+    ├── crawler.py              # 两阶段可暂停通用爬虫引擎（按模板详情抽样、分级 JS 渲染）
+    ├── exporter.py             # 单域名流式报表与图表 Excel 导出器（防公式注入）
+    ├── task_manager.py         # 任务调度、SSE 广播、历史目录管理与优雅停机
+    ├── runtime/                # 共享安全网络、RFC 9309 robots 与可复用 Chromium 会话
+    │   ├── network.py
+    │   ├── robots.py
+    │   └── renderer.py
+    ├── adapters/               # 站点适配器抽象基类、注册表与内置实现
+    │   ├── base.py
+    │   └── huawei_community.py
+    ├── simulation/             # 18 平台单页爬虫模拟与双端差异对比引擎
+    │   ├── catalog.py
+    │   └── runner.py
+    └── web/                    # 多线程流式 HTTP / REST API / SSE / 可选鉴权服务
+        ├── server.py
+        ├── crawler_views.py
+        ├── templates/
+        └── static/
 ```
 
 ### 运行测试

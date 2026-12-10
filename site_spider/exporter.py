@@ -16,6 +16,31 @@ from .scope import sanitize_domain_dirname
 from .storage import SiteUrlStore
 
 ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PURE_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
+
+
+def _safe_spreadsheet_str(text: str) -> str:
+    cleaned = ILLEGAL_XML_RE.sub("", text)
+    if not cleaned or cleaned == "-":
+        return cleaned
+    stripped = cleaned.lstrip()
+    if stripped and stripped[0] in _FORMULA_PREFIXES and not _PURE_NUMBER_RE.match(stripped):
+        return "'" + cleaned
+    return cleaned
+
+
+def _clean_excel_val(val: Any) -> Any:
+    if isinstance(val, str):
+        return _safe_spreadsheet_str(val)
+    return val
+
+
+def _sanitize_csv_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: (_safe_spreadsheet_str(v) if isinstance(v, str) else v)
+        for k, v in row.items()
+    }
 
 PAGE_TYPE_LABELS = {
     "home": ("首页", "站点或目录入口首页"),
@@ -43,12 +68,6 @@ CHART_PALETTE = [
     "06B6D4",  # Cyan
     "EA580C",  # Orange
 ]
-
-
-def _clean_excel_val(val: Any) -> Any:
-    if isinstance(val, str):
-        return ILLEGAL_XML_RE.sub("", val)
-    return val
 
 
 def _fmt_pct(part: int, total: int) -> str:
@@ -243,166 +262,166 @@ def _write_summary_csv(
         "来源",
     ]
 
-    csv_rows: list[dict[str, Any]] = []
-
-    csv_rows.append(
-        {
-            "区块": "汇总-全站概览",
-            "层级": "全站",
-            "域名": site_label,
-            "一级栏目": f"共 {len(l1_list)} 个一级栏目",
-            "二级栏目": f"共 {len(l2_list)} 个二级栏目",
-            "三级栏目": f"共 {len(l3_list)} 个三级栏目",
-            "阶段": "ALL",
-            "页面类型": "ALL",
-            "栏目下URL总数": total,
-            "结构页数": total_struct,
-            "详细页数": total_detail,
-            "下级栏目数": len(l1_list),
-            "占比": "100.00%",
-            "URL结构模板": f"{entry_url.rstrip('/')}/...",
-            "URL": entry_url,
-            "HTTP状态": "",
-            "深度": "",
-            "标题/说明": "站点去重 URL 全量统计概览（主结构 + 详细 URL + Sitemap）",
-            "来源": "+".join(rollups["by_source"].keys()),
-        }
-    )
-
-    for pt, items in sorted(by_type.items(), key=lambda kv: -len(kv[1])):
-        zh_name, desc = PAGE_TYPE_LABELS.get(pt, (pt, "网页 URL"))
-        st_cnt = sum(1 for x in items if x["phase"] == "structure")
-        dt_cnt = len(items) - st_cnt
-        sample_patterns = sorted({x["url_pattern"] for x in items if x["url_pattern"]})[:3]
-        csv_rows.append(
-            {
-                "区块": "汇总-全站概览",
-                "层级": "按页面类型",
-                "域名": site_label,
-                "一级栏目": "",
-                "二级栏目": "",
-                "三级栏目": "",
-                "阶段": "mixed",
-                "页面类型": f"{pt} ({zh_name})",
-                "栏目下URL总数": len(items),
-                "结构页数": st_cnt,
-                "详细页数": dt_cnt,
-                "下级栏目数": "",
-                "占比": _fmt_pct(len(items), total),
-                "URL结构模板": " | ".join(sample_patterns),
-                "URL": items[0]["url"],
-                "HTTP状态": "",
-                "深度": "",
-                "标题/说明": desc,
-                "来源": "",
-            }
-        )
-
-    for c in l1_list:
-        csv_rows.append(
-            {
-                "区块": "汇总-一级栏目",
-                "层级": "1级栏目",
-                "域名": site_label,
-                "一级栏目": c["l1"],
-                "二级栏目": f"含 {len(c['l2_set'])} 个二级栏目",
-                "三级栏目": f"含 {len(c['l3_set'])} 个三级栏目",
-                "阶段": "structure",
-                "页面类型": "L1",
-                "栏目下URL总数": c["total"],
-                "结构页数": c["struct_count"],
-                "详细页数": c["detail_count"],
-                "下级栏目数": len(c["l2_set"]),
-                "占比": _fmt_pct(c["total"], total),
-                "URL结构模板": " | ".join(sorted(c["patterns"])[:4]),
-                "URL": c["sample_url"],
-                "HTTP状态": "",
-                "深度": 1,
-                "标题/说明": f"一级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
-                "来源": "",
-            }
-        )
-
-    for c in l2_list:
-        csv_rows.append(
-            {
-                "区块": "汇总-二级栏目",
-                "层级": "2级栏目",
-                "域名": site_label,
-                "一级栏目": c["l1"],
-                "二级栏目": c["l2"],
-                "三级栏目": f"含 {len(c['l3_set'])} 个三级栏目" if c["l3_set"] else "-",
-                "阶段": "structure",
-                "页面类型": "L2",
-                "栏目下URL总数": c["total"],
-                "结构页数": c["struct_count"],
-                "详细页数": c["detail_count"],
-                "下级栏目数": len(c["l3_set"]),
-                "占比": _fmt_pct(c["total"], total),
-                "URL结构模板": " | ".join(sorted(c["patterns"])[:3]),
-                "URL": c["sample_url"],
-                "HTTP状态": "",
-                "深度": 2,
-                "标题/说明": f"二级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
-                "来源": "",
-            }
-        )
-
-    for c in l3_list[:500]:
-        csv_rows.append(
-            {
-                "区块": "汇总-三级栏目",
-                "层级": "3级栏目",
-                "域名": site_label,
-                "一级栏目": c["l1"],
-                "二级栏目": c["l2"],
-                "三级栏目": c["l3"],
-                "阶段": "structure",
-                "页面类型": "L3",
-                "栏目下URL总数": c["total"],
-                "结构页数": c["struct_count"],
-                "详细页数": c["detail_count"],
-                "下级栏目数": 0,
-                "占比": _fmt_pct(c["total"], total),
-                "URL结构模板": " | ".join(sorted(c["patterns"])[:3]),
-                "URL": c["sample_url"],
-                "HTTP状态": "",
-                "深度": 3,
-                "标题/说明": f"三级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
-                "来源": "",
-            }
-        )
-
-    for r in rows:
-        is_struct = r["phase"] == "structure"
-        csv_rows.append(
-            {
-                "区块": "详情-URL明细",
-                "层级": "页面明细",
-                "域名": r["host"],
-                "一级栏目": r["l1"],
-                "二级栏目": r["l2"],
-                "三级栏目": r["l3"],
-                "阶段": r["phase"],
-                "页面类型": r["page_type"],
-                "栏目下URL总数": 1,
-                "结构页数": 1 if is_struct else 0,
-                "详细页数": 0 if is_struct else 1,
-                "下级栏目数": "",
-                "占比": "",
-                "URL结构模板": r["url_pattern"],
-                "URL": r["url"],
-                "HTTP状态": r["http_status"] or "",
-                "深度": r["depth"],
-                "标题/说明": r["title"] or r["anchor_text"],
-                "来源": r["sources"],
-            }
-        )
-
     with out_csv.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(csv_rows)
+
+        def emit(row: dict[str, Any]) -> None:
+            writer.writerow(_sanitize_csv_row(row))
+
+        emit(
+            {
+                "区块": "汇总-全站概览",
+                "层级": "全站",
+                "域名": site_label,
+                "一级栏目": f"共 {len(l1_list)} 个一级栏目",
+                "二级栏目": f"共 {len(l2_list)} 个二级栏目",
+                "三级栏目": f"共 {len(l3_list)} 个三级栏目",
+                "阶段": "ALL",
+                "页面类型": "ALL",
+                "栏目下URL总数": total,
+                "结构页数": total_struct,
+                "详细页数": total_detail,
+                "下级栏目数": len(l1_list),
+                "占比": "100.00%",
+                "URL结构模板": f"{entry_url.rstrip('/')}/...",
+                "URL": entry_url,
+                "HTTP状态": "",
+                "深度": "",
+                "标题/说明": "站点去重 URL 全量统计概览（主结构 + 详细 URL + Sitemap）",
+                "来源": "+".join(rollups["by_source"].keys()),
+            }
+        )
+
+        for pt, items in sorted(by_type.items(), key=lambda kv: -len(kv[1])):
+            zh_name, desc = PAGE_TYPE_LABELS.get(pt, (pt, "网页 URL"))
+            st_cnt = sum(1 for x in items if x["phase"] == "structure")
+            dt_cnt = len(items) - st_cnt
+            sample_patterns = sorted({x["url_pattern"] for x in items if x["url_pattern"]})[:3]
+            emit(
+                {
+                    "区块": "汇总-全站概览",
+                    "层级": "按页面类型",
+                    "域名": site_label,
+                    "一级栏目": "",
+                    "二级栏目": "",
+                    "三级栏目": "",
+                    "阶段": "mixed",
+                    "页面类型": f"{pt} ({zh_name})",
+                    "栏目下URL总数": len(items),
+                    "结构页数": st_cnt,
+                    "详细页数": dt_cnt,
+                    "下级栏目数": "",
+                    "占比": _fmt_pct(len(items), total),
+                    "URL结构模板": " | ".join(sample_patterns),
+                    "URL": items[0]["url"],
+                    "HTTP状态": "",
+                    "深度": "",
+                    "标题/说明": desc,
+                    "来源": "",
+                }
+            )
+
+        for c in l1_list:
+            emit(
+                {
+                    "区块": "汇总-一级栏目",
+                    "层级": "1级栏目",
+                    "域名": site_label,
+                    "一级栏目": c["l1"],
+                    "二级栏目": f"含 {len(c['l2_set'])} 个二级栏目",
+                    "三级栏目": f"含 {len(c['l3_set'])} 个三级栏目",
+                    "阶段": "structure",
+                    "页面类型": "L1",
+                    "栏目下URL总数": c["total"],
+                    "结构页数": c["struct_count"],
+                    "详细页数": c["detail_count"],
+                    "下级栏目数": len(c["l2_set"]),
+                    "占比": _fmt_pct(c["total"], total),
+                    "URL结构模板": " | ".join(sorted(c["patterns"])[:4]),
+                    "URL": c["sample_url"],
+                    "HTTP状态": "",
+                    "深度": 1,
+                    "标题/说明": f"一级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
+                    "来源": "",
+                }
+            )
+
+        for c in l2_list:
+            emit(
+                {
+                    "区块": "汇总-二级栏目",
+                    "层级": "2级栏目",
+                    "域名": site_label,
+                    "一级栏目": c["l1"],
+                    "二级栏目": c["l2"],
+                    "三级栏目": f"含 {len(c['l3_set'])} 个三级栏目" if c["l3_set"] else "-",
+                    "阶段": "structure",
+                    "页面类型": "L2",
+                    "栏目下URL总数": c["total"],
+                    "结构页数": c["struct_count"],
+                    "详细页数": c["detail_count"],
+                    "下级栏目数": len(c["l3_set"]),
+                    "占比": _fmt_pct(c["total"], total),
+                    "URL结构模板": " | ".join(sorted(c["patterns"])[:3]),
+                    "URL": c["sample_url"],
+                    "HTTP状态": "",
+                    "深度": 2,
+                    "标题/说明": f"二级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
+                    "来源": "",
+                }
+            )
+
+        for c in l3_list[:500]:
+            emit(
+                {
+                    "区块": "汇总-三级栏目",
+                    "层级": "3级栏目",
+                    "域名": site_label,
+                    "一级栏目": c["l1"],
+                    "二级栏目": c["l2"],
+                    "三级栏目": c["l3"],
+                    "阶段": "structure",
+                    "页面类型": "L3",
+                    "栏目下URL总数": c["total"],
+                    "结构页数": c["struct_count"],
+                    "详细页数": c["detail_count"],
+                    "下级栏目数": 0,
+                    "占比": _fmt_pct(c["total"], total),
+                    "URL结构模板": " | ".join(sorted(c["patterns"])[:3]),
+                    "URL": c["sample_url"],
+                    "HTTP状态": "",
+                    "深度": 3,
+                    "标题/说明": f"三级栏目汇总（结构页 {c['struct_count']} / 详细页 {c['detail_count']}）",
+                    "来源": "",
+                }
+            )
+
+        for r in rows:
+            is_struct = r["phase"] == "structure"
+            emit(
+                {
+                    "区块": "详情-URL明细",
+                    "层级": "页面明细",
+                    "域名": r["host"],
+                    "一级栏目": r["l1"],
+                    "二级栏目": r["l2"],
+                    "三级栏目": r["l3"],
+                    "阶段": r["phase"],
+                    "页面类型": r["page_type"],
+                    "栏目下URL总数": 1,
+                    "结构页数": 1 if is_struct else 0,
+                    "详细页数": 0 if is_struct else 1,
+                    "下级栏目数": "",
+                    "占比": "",
+                    "URL结构模板": r["url_pattern"],
+                    "URL": r["url"],
+                    "HTTP状态": r["http_status"] or "",
+                    "深度": r["depth"],
+                    "标题/说明": r["title"] or r["anchor_text"],
+                    "来源": r["sources"],
+                }
+            )
 
 
 def _write_summary_xlsx(
@@ -978,7 +997,7 @@ def _write_summary_xlsx(
     det_headers = [
         "序号", "域名", "一级栏目", "二级栏目", "三级栏目",
         "阶段", "页面类型", "深度", "HTTP状态",
-        "URL结构模板", "URL", "页面标题", "发现来源", "父级URL",
+        "URL结构模板", "URL", "Canonical", "页面标题", "发现来源", "父级URL", "错误信息",
     ]
     ws_det.append(det_headers)
     for col_i in range(1, len(det_headers) + 1):
@@ -1008,9 +1027,11 @@ def _write_summary_xlsx(
                 status_val,
                 _clean_excel_val(r["url_pattern"]),
                 _clean_excel_val(r["url"]),
+                _clean_excel_val(r.get("canonical_url") or ""),
                 _clean_excel_val(r["title"] or r["anchor_text"]),
                 _clean_excel_val(r["sources"]),
                 _clean_excel_val(r["parent_url"]),
+                _clean_excel_val(r.get("error_msg") or ""),
             ]
         )
 
@@ -1057,7 +1078,7 @@ def _write_summary_xlsx(
     ws_det.auto_filter.ref = f"A1:{get_column_letter(len(det_headers))}{len(rows) + 1}"
     det_widths = {
         1: 8, 2: 22, 3: 18, 4: 18, 5: 18, 6: 11, 7: 11,
-        8: 8, 9: 11, 10: 42, 11: 56, 12: 36, 13: 22, 14: 40,
+        8: 8, 9: 11, 10: 42, 11: 56, 12: 42, 13: 36, 14: 22, 15: 40, 16: 32,
     }
     for col_i, width in det_widths.items():
         ws_det.column_dimensions[get_column_letter(col_i)].width = width
@@ -1096,12 +1117,14 @@ def export_dataset_to_dir(
     csv_fields = [
         "url", "host", "path", "phase", "page_type", "l1", "l2", "l3",
         "url_pattern", "depth", "http_status", "title", "anchor_text",
-        "parent_url", "outlinks_count", "lastmod", "sources", "is_crawled", "crawled_at",
+        "parent_url", "canonical_url", "outlinks_count", "lastmod", "sources",
+        "is_crawled", "error_msg", "crawled_at",
     ]
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f_csv:
         writer = csv.DictWriter(f_csv, fieldnames=csv_fields, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        for r in rows:
+            writer.writerow(_sanitize_csv_row(r))
 
     # 3. Rollups & summary.csv
     rollups = _build_hierarchy_rollups(rows)

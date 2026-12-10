@@ -9,9 +9,9 @@ from html.parser import HTMLParser
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from ..parser import parse_html_page
-from . import network
+from ..runtime import network
+from ..runtime.robots import RobotsPolicy
 from .catalog import BY_ID, Agent, Platform
-from .robots import RobotsPolicy
 
 
 class _BodyText(HTMLParser):
@@ -225,13 +225,17 @@ def _simulate_agent(target: str, platform: Platform, agent: Agent, timeout: floa
     if request.get("status_code") != 200 or not spider.get("is_html"):
         result["render"] = {"status": "skipped", "reason": "渲染需要抓取阶段取得 HTTP 200 的 HTML 响应。"}
         return result
-    from .renderer import capture
+    from . import renderer as _renderer
 
     render_policy = policy if render_agent == agent else RobotsPolicy(render_agent, timeout)
     final_url = request["final_url"]
     rules = render_policy.inspect(final_url)
     if rules["allowed"] is True:
-        render = capture(final_url, render_agent, render_policy, timeout)
+        if _renderer.current_session() is None:
+            with _renderer.use_session(_renderer.get_shared_simulation_session()):
+                render = _renderer.capture(final_url, render_agent, render_policy, timeout)
+        else:
+            render = _renderer.capture(final_url, render_agent, render_policy, timeout)
         if "rendered_content" in render and "content" in spider:
             delta = render["rendered_content"]["body_text_length"] - spider["content"]["body_text_length"]
             render["comparison"] = {"body_text_delta": delta, "initial_truncated": spider["truncated"]}

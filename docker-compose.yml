@@ -1,13 +1,13 @@
 # ==============================================================================
 # Site Spider - Docker Compose 部署配置
 #
-# 推荐通过 ./desploy.sh docker <命令> 进行线上部署与更新：
-#   ./desploy.sh docker start       # 首次构建并启动
-#   ./desploy.sh docker restart     # 代码或 .env 更新后重建镜像并重启
-#   ./desploy.sh docker deploy      # Git 拉取最新代码 + 重建并重启
-#   ./desploy.sh docker status      # 查看容器运行状态与健康检查
-#   ./desploy.sh docker logs        # 实时查看容器日志
-#   ./desploy.sh docker stop        # 停止容器
+# 推荐通过 ./deploy.sh docker <命令> 进行线上部署与更新：
+#   ./deploy.sh docker start       # 首次构建并启动
+#   ./deploy.sh docker restart     # 代码或 .env 更新后重建镜像并重启
+#   ./deploy.sh docker deploy      # Git 拉取最新代码 + 重建并重启
+#   ./deploy.sh docker status      # 查看容器运行状态与健康检查
+#   ./deploy.sh docker logs        # 实时查看容器日志
+#   ./deploy.sh docker stop        # 停止容器
 # ==============================================================================
 
 services:
@@ -48,7 +48,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/api/config', timeout=3); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)",
+          "import urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({})); r = op.open('http://127.0.0.1:8765/healthz', timeout=3); code = r.status; r.close(); raise SystemExit(0 if code == 200 else 1)",
         ]
       interval: 30s
       timeout: 5s

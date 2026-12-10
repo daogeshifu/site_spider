@@ -35,6 +35,16 @@
       <p>从 Sitemap 和站内链接发现页面，按栏目查看 URL 与抓取报告。</p>
     </div>
     <div id="toastBanner" class="toast hidden" role="status"></div>
+    <div id="authBanner" class="auth-banner hidden" role="region" aria-label="访问令牌认证">
+      <div class="auth-banner-text">
+        <strong>服务已启用访问认证</strong>
+        <span>请输入环境变量 <code>APP_AUTH_TOKEN</code> 对应的访问令牌以继续操作。</span>
+      </div>
+      <div class="auth-banner-form">
+        <input id="authTokenInput" type="password" placeholder="输入访问令牌" autocomplete="off">
+        <button id="btnAuthLogin" class="btn btn-primary btn-sm" type="button">验证并登录</button>
+      </div>
+    </div>
 
     <div class="workspace-grid">
       <section class="card config-card" id="crawl-config" aria-labelledby="configHeading">
@@ -95,11 +105,29 @@
               </div>
             </details>
           </fieldset>
+          <fieldset class="field-group">
+            <legend class="field-label">缓存策略</legend>
+            <div class="scope-grid">
+              <label class="choice">
+                <input type="radio" name="cacheMode" value="supplement" checked>
+                <span class="choice-title">续抓</span><span class="choice-desc">从本范围的缓存继续</span>
+              </label>
+              <label class="choice">
+                <input type="radio" name="cacheMode" value="clear">
+                <span class="choice-title">清空重抓</span><span class="choice-desc">清空本任务后重新抓取</span>
+              </label>
+              <label class="choice">
+                <input type="radio" name="cacheMode" value="new">
+                <span class="choice-title">新建任务</span><span class="choice-desc">另存一份独立结果</span>
+              </label>
+            </div>
+            <div id="cacheStatus" class="scope-preview" role="status"></div>
+          </fieldset>
         </div>
 
         <details id="advancedSettings" class="advanced">
           <summary>
-            <strong>高级设置</strong><span id="settingsSummary">2,000 页 · 6 线程</span>
+            <strong>高级设置</strong><span id="settingsSummary">2,000 页 · 详情 10/模板 · 6 线程</span>
             <svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg>
           </summary>
           <div class="advanced-body">
@@ -114,15 +142,22 @@
               <div class="field"><label for="structureMaxDepth">主结构深度</label><input id="structureMaxDepth" type="number" min="1" max="6" value="2"></div>
               <div class="field"><label for="maxDepth">最大抓取深度</label><input id="maxDepth" type="number" min="1" max="15" value="5"></div>
               <div class="field"><label for="maxPages">最大页数 <small>0 为不限</small></label><input id="maxPages" type="number" min="0" step="100" value="2000"></div>
+              <div class="field" id="detailPerPatternField"><label for="detailPerPattern">详情页数量 <small id="detailPerPatternHint">每模板，0 为不限</small></label><input id="detailPerPattern" type="number" min="0" step="1" value="10"></div>
               <div class="field"><label for="workers">并发线程</label><input id="workers" type="number" min="1" max="32" value="6"></div>
-              <div class="field"><label for="delay">请求间隔（秒）</label><input id="delay" type="number" min="0" max="10" step="0.05" value="0.2"></div>
             </div>
             <div class="switches-row">
               <label><input id="useSitemap" type="checkbox" checked>自动解析 Sitemap</label>
               <label><input id="discoverJsLinks" type="checkbox" checked>发现 JS 异步链接与分类卡片</label>
+              <label class="inline-select-label" for="jsRenderMode"><span>JS 渲染策略</span>
+                <select id="jsRenderMode">
+                  <option value="auto">智能（主结构+动态页）</option>
+                  <option value="structure_only">仅主结构页</option>
+                  <option value="all">全部含脚本页</option>
+                </select>
+              </label>
               <label><input id="ignoreQuery" type="checkbox">忽略 URL 查询参数</label>
               <label><input id="respectRobots" type="checkbox">遵守 robots.txt</label>
-              <label><input id="enableAdapters" type="checkbox" checked>启用站点适配器（含华为社区）</label>
+              <label><input id="enableAdapters" type="checkbox" checked><span id="adapterSwitchText">启用内置站点适配器</span></label>
               <label><input id="splitSubdomains" type="checkbox" checked>按子域名拆分输出目录</label>
             </div>
           </div>
@@ -200,6 +235,7 @@
           <button id="btnHistorySupplement" class="btn btn-secondary btn-sm" type="button">增量补抓</button>
           <button id="btnHistoryClearRecrawl" class="btn btn-danger btn-sm" type="button">清空缓存并重抓</button>
           <button id="btnHistoryRegenExcel" class="btn btn-secondary btn-sm" type="button">重新生成 Excel</button>
+          <button id="btnHistoryDelete" class="btn btn-danger btn-sm" type="button">删除记录</button>
         </div>
       </div>
       <div id="resultDownloadBanner" class="result-download-banner hidden">
@@ -232,12 +268,14 @@
 
       <div class="tab-panel" id="tab-urls" role="tabpanel" aria-labelledby="view-urls" hidden>
         <div class="filter-bar">
-          <input id="filterSearch" type="search" aria-label="搜索 URL、标题或模板" placeholder="搜索 URL、标题或模板">
+          <input id="filterSearch" type="search" aria-label="搜索 URL、标题、模板或错误信息" placeholder="搜索 URL、标题、模板或错误">
+          <select id="filterCrawlState" aria-label="筛选抓取状态"><option value="">全部状态</option><option value="crawled">已抓取</option><option value="failed">抓取失败</option><option value="pending">待抓取</option></select>
           <select id="filterPhase" aria-label="筛选抓取阶段"><option value="">全部阶段</option><option value="structure">主结构</option><option value="detail">详情页</option></select>
           <select id="filterPageType" aria-label="筛选页面类型">
             <option value="">全部页面类型</option><option value="home">首页</option><option value="section">栏目页</option><option value="list">列表页</option><option value="detail">详情页</option><option value="forum">版块</option><option value="gallery">图库</option><option value="subforum">子版块</option><option value="topic">帖子</option><option value="static">静态页</option>
           </select>
           <input id="filterL1" type="text" aria-label="筛选一级栏目" placeholder="一级栏目">
+          <input id="filterL2" type="text" aria-label="筛选二级栏目" placeholder="二级栏目">
           <button id="btnFilterClear" class="btn btn-ghost btn-sm" type="button">重置筛选</button>
         </div>
         <div class="table-wrap" role="region" aria-label="URL 明细，可横向滚动" tabindex="0">
@@ -253,7 +291,18 @@
       </div>
 
       <div class="tab-panel" id="tab-logs" role="tabpanel" aria-labelledby="view-logs" hidden>
-        <div class="panel-toolbar"><span id="logHint" class="panel-hint">按时间查看抓取、暂停和导出事件。</span><label class="check-label"><input id="autoScrollLog" type="checkbox" checked>自动滚动</label></div>
+        <div class="panel-toolbar">
+          <span id="logHint" class="panel-hint">按时间查看抓取、暂停和导出事件。</span>
+          <div class="log-tools">
+            <select id="logLevelFilter" aria-label="筛选日志级别">
+              <option value="all">全部级别</option>
+              <option value="warn_error">仅警告与错误</option>
+              <option value="stage">仅阶段与完成</option>
+            </select>
+            <input id="logSearchInput" type="search" aria-label="过滤日志关键词" placeholder="过滤日志关键词">
+            <label class="check-label"><input id="autoScrollLog" type="checkbox" checked>自动滚动</label>
+          </div>
+        </div>
         <div id="logConsole" class="log-console" tabindex="0" aria-label="抓取日志"><div class="log-line log-INFO">等待任务启动…</div></div>
       </div>
 

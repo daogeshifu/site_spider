@@ -1,19 +1,41 @@
-"""Resilient, pause/stop-aware HTTP client built on Python's standard library."""
+"""Resilient, SSRF-aware, Keep-Alive HTTP client built on Python's standard library."""
 
 from __future__ import annotations
 
-import gzip
+import base64
+import email.utils
 import http.client
 import json
 import random
+import socket
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import quote, unquote, urljoin, urlsplit
+
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_NON_RETRY_CLIENT_STATUSES = {400, 401, 403, 404, 405, 410, 451}
+_BINARY_MIME_PREFIXES = (
+    "image/",
+    "video/",
+    "audio/",
+    "font/",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-rar",
+    "application/x-7z",
+    "application/octet-stream",
+    "application/msword",
+    "application/vnd.",
+)
 
 
 class CrawlStoppedError(Exception):
@@ -39,8 +61,37 @@ class HttpResponse:
             return self.body.decode("utf-8", errors="replace")
 
 
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        sec = float(cleaned)
+        if sec >= 0:
+            return min(30.0, sec)
+    except ValueError:
+        pass
+    try:
+        dt_val = email.utils.parsedate_to_datetime(cleaned)
+        if dt_val is not None:
+            delta = dt_val.timestamp() - time.time()
+            return min(30.0, max(0.0, delta))
+    except Exception:
+        pass
+    return None
+
+
+def _is_binary_content_type(content_type: str) -> bool:
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if not mime:
+        return False
+    return any(mime.startswith(prefix) for prefix in _BINARY_MIME_PREFIXES)
+
+
 class ResilientHttpClient:
-    """Thread-safe HTTP client with polite jitter delay, exponential backoff, proxy, and pause/stop hooks."""
+    """Thread-safe HTTP client with Keep-Alive pool, SSRF guard, Retry-After backoff, and pause/stop hooks."""
 
     def __init__(
         self,
@@ -52,6 +103,8 @@ class ResilientHttpClient:
         verify_ssl: bool = True,
         http_proxy: str = "",
         https_proxy: str = "",
+        allow_private_network: bool = True,
+        allow_fake_ip: bool = False,
         pause_check: Callable[[], None] | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
@@ -61,6 +114,10 @@ class ResilientHttpClient:
         self.retries = max(1, retries)
         self.delay = max(0.0, delay)
         self.verify_ssl = verify_ssl
+        self.http_proxy = (http_proxy or "").strip()
+        self.https_proxy = (https_proxy or "").strip()
+        self.allow_private_network = allow_private_network
+        self.allow_fake_ip = allow_fake_ip
         self.pause_check = pause_check
         self.stop_event = stop_event
 
@@ -69,16 +126,49 @@ class ResilientHttpClient:
         else:
             self._ssl_ctx = ssl._create_unverified_context()
 
-        handlers: list[Any] = [urllib.request.HTTPSHandler(context=self._ssl_ctx)]
-        proxies: dict[str, str] = {}
-        if http_proxy:
-            proxies["http"] = http_proxy
-        if https_proxy:
-            proxies["https"] = https_proxy
-        if proxies:
-            handlers.insert(0, urllib.request.ProxyHandler(proxies))
+        # Per-host rate limiting & Retry-After backoff state
+        self._host_lock = threading.Lock()
+        self._host_next_allowed: dict[str, float] = {}
+        self._host_min_delay: dict[str, float] = {}
 
-        self._opener = urllib.request.build_opener(*handlers)
+        # Thread-local Keep-Alive connection pool for direct connections
+        self._pool_local = threading.local()
+        self._all_conns_lock = threading.Lock()
+        self._all_conns: set[http.client.HTTPConnection] = set()
+
+    def set_host_min_delay(self, host: str, delay_seconds: float) -> None:
+        clean = (host or "").strip().lower()
+        if not clean or delay_seconds <= 0:
+            return
+        with self._host_lock:
+            current = self._host_min_delay.get(clean, 0.0)
+            self._host_min_delay[clean] = max(current, min(30.0, float(delay_seconds)))
+
+    def note_host_backoff(self, host: str, seconds: float) -> None:
+        clean = (host or "").strip().lower()
+        if not clean or seconds <= 0:
+            return
+        target = time.monotonic() + min(30.0, float(seconds))
+        with self._host_lock:
+            prev = self._host_next_allowed.get(clean, 0.0)
+            if target > prev:
+                self._host_next_allowed[clean] = target
+
+    def _wait_host_budget(self, host: str) -> None:
+        clean = (host or "").strip().lower()
+        now = time.monotonic()
+        wait_sec = 0.0
+        with self._host_lock:
+            min_d = max(self.delay, self._host_min_delay.get(clean, 0.0))
+            next_ok = self._host_next_allowed.get(clean, 0.0)
+            if next_ok > now:
+                wait_sec = next_ok - now
+            if min_d > 0:
+                jitter = min_d * random.uniform(0.7, 1.3)
+                wait_sec = max(wait_sec, jitter)
+                self._host_next_allowed[clean] = max(now, next_ok) + jitter * 0.5
+        if wait_sec > 0:
+            self._sleep_interruptible(wait_sec)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0:
@@ -99,22 +189,211 @@ class ResilientHttpClient:
             else:
                 time.sleep(chunk)
 
-    def _decompress(self, raw: bytes, encoding: str) -> bytes:
+    def _decompress(self, raw: bytes, encoding: str, max_bytes: int = 12 * 1024 * 1024) -> bytes:
         enc = (encoding or "").lower().strip()
-        if enc == "gzip":
-            try:
-                return gzip.decompress(raw)
-            except Exception:
-                return raw
-        if enc == "deflate":
-            try:
-                return zlib.decompress(raw)
-            except Exception:
+        if enc not in ("gzip", "x-gzip", "deflate"):
+            return raw[:max_bytes]
+        try:
+            bits = 16 + zlib.MAX_WBITS if enc in ("gzip", "x-gzip") else zlib.MAX_WBITS
+            return zlib.decompressobj(bits).decompress(raw, max_bytes + 1)[:max_bytes]
+        except zlib.error:
+            if enc == "deflate":
                 try:
-                    return zlib.decompress(raw, -zlib.MAX_WBITS)
-                except Exception:
-                    return raw
-        return raw
+                    return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, max_bytes + 1)[:max_bytes]
+                except zlib.error:
+                    return raw[:max_bytes]
+            return raw[:max_bytes]
+
+    def _get_pool(self) -> OrderedDict[tuple[str, str, int], http.client.HTTPConnection]:
+        pool = getattr(self._pool_local, "conns", None)
+        if pool is None:
+            pool = OrderedDict()
+            self._pool_local.conns = pool
+        return pool
+
+    def _discard_conn(self, key: tuple[str, str, int], conn: http.client.HTTPConnection | None) -> None:
+        pool = self._get_pool()
+        if pool.get(key) is conn:
+            pool.pop(key, None)
+        if conn is not None:
+            with self._all_conns_lock:
+                self._all_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _acquire_direct_conn(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        pool = self._get_pool()
+        key = (scheme, host, port)
+        cached = pool.get(key)
+        if cached is not None and cached.sock is not None:
+            pool.move_to_end(key)
+            return cached, True
+
+        if cached is not None:
+            self._discard_conn(key, cached)
+
+        from .runtime.network import validate_host_addresses
+
+        addresses = validate_host_addresses(
+            host,
+            port,
+            allow_private=self.allow_private_network,
+            allow_fake_ip=self.allow_fake_ip,
+        )
+        conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        sock = None
+        for idx, (_, _, _, _, endpoint) in enumerate(addresses):
+            try:
+                sock = socket.create_connection((endpoint[0], port), self.timeout)
+                break
+            except OSError:
+                if idx == len(addresses) - 1:
+                    raise
+        if sock is None:
+            raise OSError(f"无法连接到 {host}:{port}")
+        if scheme == "https":
+            try:
+                sock = self._ssl_ctx.wrap_socket(sock, server_hostname=host)
+            except Exception:
+                sock.close()
+                raise
+        conn.sock = sock
+
+        while len(pool) >= 8:
+            _, evicted = pool.popitem(last=False)
+            with self._all_conns_lock:
+                self._all_conns.discard(evicted)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        pool[key] = conn
+        with self._all_conns_lock:
+            self._all_conns.add(conn)
+        return conn, False
+
+    def _proxy_for(self, scheme: str) -> str:
+        if scheme == "https":
+            return self.https_proxy or self.http_proxy
+        return self.http_proxy
+
+    def _open_proxy_conn(
+        self,
+        url: str,
+        parts,
+        host: str,
+        port: int,
+        proxy_url: str,
+        req_headers: dict[str, str],
+    ) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+        proxy = urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+        if proxy.scheme not in ("http", "https") or not proxy.hostname:
+            raise ValueError("代理地址格式无效，仅支持 HTTP/HTTPS 代理。")
+        proxy_port = proxy.port or (443 if proxy.scheme == "https" else 80)
+        auth: dict[str, str] = {}
+        if proxy.username is not None:
+            raw = f"{unquote(proxy.username)}:{unquote(proxy.password or '')}".encode("utf-8")
+            auth["Proxy-Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                proxy.hostname,
+                proxy_port,
+                timeout=self.timeout,
+                context=self._ssl_ctx,
+            )
+            conn.set_tunnel(host, port, headers=auth or None)
+            safe = "/%:@!$&'()*+,;=-._~"
+            target = quote(parts.path or "/", safe=safe)
+            if parts.query:
+                target += "?" + quote(parts.query, safe=safe + "?")
+            return conn, target, {**req_headers, "Connection": "close"}
+        conn = http.client.HTTPConnection(proxy.hostname, proxy_port, timeout=self.timeout)
+        return conn, url, {**req_headers, **auth, "Connection": "close"}
+
+    def _single_hop(
+        self,
+        url: str,
+        method: str,
+        req_headers: dict[str, str],
+        data: bytes | None,
+        max_bytes: int,
+        skip_binary_body: bool,
+    ) -> HttpResponse:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"仅支持 HTTP/HTTPS 网址: {url}")
+        host = parts.hostname.lower()
+        port = parts.port or (443 if scheme == "https" else 80)
+
+        proxy_url = self._proxy_for(scheme)
+        if proxy_url:
+            if not self.allow_private_network:
+                from .runtime.network import is_private_or_local_host
+
+                if is_private_or_local_host(host):
+                    raise ValueError("目标地址为非公网或本地地址，已被安全策略拦截。")
+            conn, target, send_headers = self._open_proxy_conn(url, parts, host, port, proxy_url, req_headers)
+            try:
+                conn.request(method, target, body=data, headers=send_headers)
+                with conn.getresponse() as resp:
+                    status = int(resp.status)
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    content_type = resp_headers.get("content-type", "")
+                    if skip_binary_body and _is_binary_content_type(content_type):
+                        raw = b""
+                    else:
+                        raw = resp.read(max_bytes)
+                        raw = self._decompress(raw, resp_headers.get("content-encoding", ""), max_bytes=max_bytes)
+                    return HttpResponse(url=url, status=status, content_type=content_type, body=raw, headers=resp_headers)
+            finally:
+                conn.close()
+
+        safe = "/%:@!$&'()*+,;=-._~"
+        target = quote(parts.path or "/", safe=safe)
+        if parts.query:
+            target += "?" + quote(parts.query, safe=safe + "?")
+        send_headers = {**req_headers, "Host": parts.netloc, "Connection": "keep-alive"}
+        key = (scheme, host, port)
+
+        for retry_stale in (True, False):
+            conn, reused = self._acquire_direct_conn(scheme, host, port)
+            try:
+                conn.request(method, target, body=data, headers=send_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                content_type = resp_headers.get("content-type", "")
+                conn_hdr = resp_headers.get("connection", "").lower()
+                if skip_binary_body and _is_binary_content_type(content_type):
+                    resp.close()
+                    self._discard_conn(key, conn)
+                    raw = b""
+                else:
+                    raw = resp.read(max_bytes + 1)
+                    truncated_read = len(raw) > max_bytes
+                    raw = raw[:max_bytes]
+                    raw = self._decompress(raw, resp_headers.get("content-encoding", ""), max_bytes=max_bytes)
+                    if truncated_read or "close" in conn_hdr or resp.will_close:
+                        resp.close()
+                        self._discard_conn(key, conn)
+                return HttpResponse(url=url, status=status, content_type=content_type, body=raw, headers=resp_headers)
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                self._discard_conn(key, conn)
+                if reused and retry_stale:
+                    continue
+                raise
+            except Exception:
+                self._discard_conn(key, conn)
+                raise
+        raise RuntimeError(f"无法建立连接: {url}")
 
     def request(
         self,
@@ -124,16 +403,18 @@ class ResilientHttpClient:
         data: bytes | None = None,
         max_bytes: int = 12 * 1024 * 1024,
         allow_non_2xx: bool = False,
+        skip_binary_body: bool = False,
     ) -> HttpResponse:
         req_headers = {
             "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": self.accept_language,
             "Accept-Encoding": "gzip, deflate",
-            "Connection": "close",
         }
         if headers:
             req_headers.update(headers)
+
+        from .runtime.network import FetchError
 
         last_err: Exception | None = None
         for attempt in range(1, self.retries + 1):
@@ -142,44 +423,65 @@ class ResilientHttpClient:
             if self.pause_check is not None:
                 self.pause_check()
 
-            if self.delay > 0:
-                self._sleep_interruptible(self.delay * random.uniform(0.7, 1.3))
-
-            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+            current_url = url
+            current_method = method
+            current_data = data
             try:
-                with self._opener.open(req, timeout=self.timeout) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    final_url = resp.geturl() or url
-                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    content_type = resp_headers.get("content-type", "")
-                    raw = resp.read(max_bytes)
-                    raw = self._decompress(raw, resp_headers.get("content-encoding", ""))
-                    return HttpResponse(
-                        url=final_url,
-                        status=status,
-                        content_type=content_type,
-                        body=raw,
-                        headers=resp_headers,
+                resp: HttpResponse | None = None
+                for _hop in range(7):
+                    hop_host = (urlsplit(current_url).hostname or "").lower()
+                    self._wait_host_budget(hop_host)
+                    resp = self._single_hop(
+                        current_url,
+                        current_method,
+                        req_headers,
+                        current_data,
+                        max_bytes=max_bytes,
+                        skip_binary_body=skip_binary_body,
                     )
+                    if resp.status in _REDIRECT_STATUSES and resp.headers.get("location"):
+                        next_url = urljoin(current_url, resp.headers["location"].strip())
+                        if resp.status in (301, 302, 303) and current_method not in ("GET", "HEAD"):
+                            current_method = "GET"
+                            current_data = None
+                        current_url = next_url
+                        continue
+                    break
+                else:
+                    raise RuntimeError(f"重定向次数过多: {url}")
+
+                assert resp is not None
+                status = resp.status
+                if status in _NON_RETRY_CLIENT_STATUSES:
+                    if allow_non_2xx:
+                        return resp
+                    raise urllib.error.HTTPError(resp.url, status, f"HTTP {status}", resp.headers, None)
+
+                if status == 429 or status >= 500:
+                    retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+                    backoff = retry_after if retry_after is not None else min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
+                    self.note_host_backoff(urlsplit(resp.url).hostname or "", backoff)
+                    last_err = urllib.error.HTTPError(resp.url, status, f"HTTP {status}", resp.headers, None)
+                    if attempt < self.retries:
+                        self._sleep_interruptible(backoff)
+                        continue
+                    if allow_non_2xx:
+                        return resp
+                    raise last_err
+
+                return resp
+            except CrawlStoppedError:
+                raise
             except urllib.error.HTTPError as exc:
-                last_err = exc
-                status = int(exc.code)
-                if allow_non_2xx and status in (400, 401, 403, 404, 405, 410, 451):
-                    resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-                    return HttpResponse(
-                        url=exc.geturl() or url,
-                        status=status,
-                        content_type=resp_headers.get("content-type", ""),
-                        body=b"",
-                        headers=resp_headers,
-                    )
-                if status in (400, 401, 403, 404, 405, 410, 451):
+                if exc.code in _NON_RETRY_CLIENT_STATUSES:
                     raise
+                last_err = exc
                 if attempt < self.retries:
                     backoff = min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
                     self._sleep_interruptible(backoff)
-            except CrawlStoppedError:
-                raise
+            except (FetchError, ValueError) as exc:
+                # SSRF blocks or invalid URLs should fail immediately without pointless retries.
+                raise RuntimeError(str(exc)) from exc
             except (
                 urllib.error.URLError,
                 ssl.SSLError,
@@ -220,7 +522,20 @@ class ResilientHttpClient:
                         raise ValueError("API 响应不是 JSON 对象")
                     validate(result)
                 return result
-            except ValueError:
+            except ValueError as exc:
+                # Adaptive backoff on API-level throttling (e.g. Sentinel 418 / rate limit)
+                if "418" in str(exc) or "rate" in str(exc).lower() or "blocked" in str(exc).lower():
+                    self.note_host_backoff(urlsplit(url).hostname or "", min(10.0, 2.0 * attempt))
                 if attempt == attempts:
                     raise
                 self._sleep_interruptible(min(15.0, 1.5 ** attempt))
+
+    def close(self) -> None:
+        with self._all_conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
