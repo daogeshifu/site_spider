@@ -91,14 +91,16 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
         crawl_mode=crawl_mode,
         structure_max_depth=args.structure_depth if args.structure_depth is not None else cfg.structure_max_depth,
         max_depth=args.max_depth if args.max_depth is not None else cfg.default_max_depth,
-        max_pages=args.max_pages if args.max_pages is not None else cfg.default_max_pages,
+        max_pages=cfg.default_max_pages if args.max_pages is None else max(0, args.max_pages),
         detail_per_pattern=max(0, detail_per_pattern),
+        max_sitemaps=cfg.default_max_sitemaps if args.max_sitemaps is None else max(0, args.max_sitemaps),
+        max_adapter_urls=cfg.default_max_adapter_urls if args.max_adapter_urls is None else max(0, args.max_adapter_urls),
         workers=args.workers if args.workers is not None else cfg.default_workers,
         delay=args.delay if args.delay is not None else cfg.default_delay,
         timeout=args.timeout if args.timeout is not None else cfg.default_timeout,
         retries=args.retries if args.retries is not None else cfg.default_retries,
         use_sitemap=not args.no_sitemap if args.no_sitemap else cfg.use_sitemap,
-        respect_robots=args.respect_robots or cfg.respect_robots,
+        respect_robots=cfg.respect_robots if args.respect_robots is None else args.respect_robots,
         discover_js_links=cfg.discover_js_links if args.js_links is None else args.js_links,
         js_render_mode=args.js_render_mode or cfg.js_render_mode,
         ignore_query_params=args.ignore_query or cfg.ignore_query_params,
@@ -115,24 +117,44 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
             print(f"[{data['timestamp']}] [{data['level']}] {data['message']}", flush=True)
 
     crawler = SiteCrawler(task_id="cli", req=req, app_config=cfg, on_event=_on_event)
+    # Leave SQLite transactions and worker joins uninterrupted until final export.
+    interrupt = False
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        nonlocal interrupt
+        interrupt = True
+
+    handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, request_stop)
     try:
-        snap = crawler.run_blocking()
-    except KeyboardInterrupt:
-        print("\n收到中断信号，正在导出当前已抓取结果...", file=sys.stderr, flush=True)
-        crawler.stop()
+        crawler.start()
+        while not crawler.wait_finished(timeout=0.2):
+            if interrupt:
+                interrupt = False
+                crawler.stop()
         snap = crawler.snapshot()
     finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
         crawler.close()
 
     print("\n=== 抓取结果汇总 ===")
     print(f"  输出目录   : {snap.output_dir}")
     print(f"  总 URL 数  : {snap.discovered_urls} (主结构 {snap.structure_urls} / 详细 {snap.detail_urls})")
-    print(f"  已抓取页数 : {snap.crawled_pages} (失败 {snap.failed_pages})")
+    print(f"  本轮访问   : {snap.requested_this_run} 页，结束原因 {snap.finish_reason}")
+    print(f"  请求覆盖率 : {snap.coverage_pct:.2f}%（已请求 {snap.requested_urls} 条，含失败）")
+    print(f"  累计成功   : {snap.crawled_pages} (HTML {snap.html_pages}，失败 {snap.failed_pages})")
+    print(f"  未访问原因 : 未入队 {snap.unqueued_urls}，策略跳过 {snap.skipped_robots}，待抓 {snap.pending_structure + snap.pending_detail}")
+    print(f"  页面证据   : 重定向 {snap.redirect_urls}，JS 未完成 {snap.js_incomplete_pages}")
     if snap.detail_per_pattern > 0:
-        print(f"  详情抽样   : 每模板上限 {snap.detail_per_pattern} 条 (跳过冗余 {snap.skipped_by_pattern_limit} 条)")
+        print(f"  详情抽样   : 每模板上限 {snap.detail_per_pattern} 条 (跳过 {snap.skipped_by_pattern_limit} 条)")
     print(f"  栏目层级   : L1={snap.l1_count}, L2={snap.l2_count}, L3={snap.l3_count}")
     print(f"  总耗时     : {snap.elapsed_seconds}s")
-    return 0
+    if snap.error_message:
+        print(snap.error_message, file=sys.stderr)
+    return 1 if snap.status == "error" else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,6 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="two_phase 模式下每种泛化 URL 模板最多抓取的详情页数 (默认 10, 0=不限)",
     )
+    p_crawl.add_argument("--max-sitemaps", type=int, default=None, help="每次扫描的 Sitemap 数量上限（默认 80，0 不限）")
+    p_crawl.add_argument("--max-adapter-urls", type=int, default=None, help="接口累计发现的不同详情 URL 上限（默认 0 不限）")
     p_crawl.add_argument("--workers", type=int, default=None, help="并发线程数")
     p_crawl.add_argument("--delay", type=float, default=None, help="请求延时（秒）")
     p_crawl.add_argument("--timeout", type=int, default=None, help="请求超时（秒）")
@@ -185,9 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--js-render-mode",
         choices=["auto", "structure_only", "all", "off"],
         default=None,
-        help="JS 渲染触发策略: auto(主结构+动态页) | structure_only(仅主结构) | all(全部含脚本页) | off",
+        help="JS 渲染触发策略: auto(主结构、列表和动态页) | structure_only(仅主结构) | all(全部含脚本页) | off",
     )
-    p_crawl.add_argument("--respect-robots", action="store_true", help="严格遵守 robots.txt")
+    p_crawl.add_argument("--respect-robots", action=argparse.BooleanOptionalAction, default=None, help="严格遵守 robots.txt")
     p_crawl.add_argument("--ignore-query", action="store_true", help="忽略 URL 查询参数")
     p_crawl.add_argument("--no-adapters", action="store_true", help="禁用内置站点适配器")
     p_crawl.add_argument("--no-xlsx", action="store_true", help="跳过 Excel 报表生成")

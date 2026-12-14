@@ -251,7 +251,7 @@ class TestImprovements(unittest.TestCase):
         self.assertFalse(rules.can_fetch("SiteSpider/1.0", "https://a.example.org/secret/x"))
         self.assertTrue(rules.can_fetch("SiteSpider/1.0", "https://a.example.org/secret/public"))
 
-    def test_sitemap_external_host_pruning(self):
+    def test_sitemap_external_host_not_discarded_after_two_misses(self):
         origin = "https://www.dahuatech.com"
         ext_origin = "https://www.dahuasecurity.com"
         index_xml = (
@@ -281,8 +281,8 @@ class TestImprovements(unittest.TestCase):
             with patch.object(crawler.client, "request", side_effect=fake_request):
                 added = crawler._discover_robots_and_sitemaps()
             self.assertEqual(added, 0)
-            # Pruned after 2 consecutive zero-hit external child sitemaps instead of fetching all 10
-            self.assertEqual(len(fetched_sitemaps), 2)
+            # An external host may contain many countries. Two misses must not discard the remainder.
+            self.assertEqual(len(fetched_sitemaps), 10)
 
     def test_js_render_modes_auto_vs_structure_only_vs_all(self):
         origin = "https://example.org"

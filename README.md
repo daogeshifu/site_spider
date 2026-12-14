@@ -4,12 +4,12 @@
 
 **轻量、零强依赖的通用站点 URL 结构爬虫**
 
-先探 Sitemap 与导航主结构，再沿分支并发抓取详情页；内置实时 Web 工作台、断点续传、增量缓存与单域名可视化报表导出。
+先检查访问规则和入口页，再从 Sitemap、站内导航、JS 页面与站点接口发现 URL。支持分阶段抓取、断点续传和按任务导出报告。
 
-![Python](https://img.shields.io/badge/Python-3.9%2B-2563EB?style=flat-square&logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10%2B-2563EB?style=flat-square&logo=python&logoColor=white)
 ![Core](https://img.shields.io/badge/Core-Zero%20Dependencies-0D9488?style=flat-square)
 ![Interface](https://img.shields.io/badge/Interface-Web%20UI%20%2B%20CLI-4F46E5?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v1.0.0-334155?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v1.1.0-334155?style=flat-square)
 
 [核心能力](#核心能力) · [抓取策略](#抓取流程与策略) · [快速开始](#快速开始) · [使用指南](#使用指南) · [输出产物](#输出产物) · [项目结构](#项目结构)
 
@@ -19,21 +19,31 @@
 
 ## 核心能力
 
-- **两阶段结构化爬取**：优先解析 `robots.txt` / Sitemap 与站内导航构建 `L1 → L2 → L3` 主结构树，再沿分支并发抓取分页与详情页，自动归纳泛化 URL 模板（如 `/blog/{year}/{slug}.html`）。
+- **两阶段结构化爬取**：解析 `robots.txt`、Sitemap 与站内导航，构建 `L1 → L2 → L3` 主结构树，再沿分支并发抓取分页与详情页，自动归纳泛化 URL 模板（如 `/blog/{year}/{slug}.html`）。
 - **实时 Web 控制台**：基于 SSE 实时推送进度、目录结构树、URL 明细与运行日志，随时支持 **暂停抓取 / 断点续传 / 停止并导出**。
-- **增量缓存与重抓**：从历史记录选择具体任务后，支持 **基于缓存补充抓取 (`supplement`)** 跳过已抓页并合并生成新汇总表，或 **清空重抓 (`clear`)**。
+- **增量缓存与重抓**：从历史记录选择具体任务后，支持 **基于缓存补充抓取 (`supplement`)** 优先补抓未处理的地址并刷新入口，合并生成新汇总表，或 **清空重抓 (`clear`)**。
 - **可视化多格式报表**：按抓取任务独立目录输出，内置含仪表盘与图表的 3-Sheet Excel、CSV、TXT、JSON 及 SQLite 持久化数据库。
-- **零强依赖 & 可扩展**：Web 服务、爬虫引擎、解析器与存储完全基于 Python 3.9+ 标准库运行；内置站点适配器机制（如自动识别 `consumer.huawei.com/<site>/community/` 调用 SGW API 补全）。
+- **零强依赖 & 可扩展**：Web 服务、爬虫引擎、解析器与存储完全基于 Python 3.10+ 标准库运行；内置站点适配器机制（如自动识别 `consumer.huawei.com/<site>/community/` 调用 SGW API 补全）。
 
 ---
 
 ## 抓取流程与策略
 
 ```mermaid
-flowchart LR
-    P0["Phase 0 · 入口探测与 Sitemap"] --> P1["Phase 1 · 导航主结构 L1-L3"]
-    P1 --> P2["Phase 2 · 并发详情与模板归纳"]
-    P2 --> OUT["SQLite 持久化 & 单域名报表导出"]
+flowchart TD
+    A["入口与访问规则"] --> B["原始 HTML 与组件"]
+    B --> C["按需渲染和分页探测"]
+    A --> D["Sitemap 与站点接口"]
+    B --> E["范围检查和 URL 去重"]
+    C --> E
+    D --> E
+    E --> F{"当前策略能否访问"}
+    F -->|可以| G["结构、列表与详情队列"]
+    F -->|受限| H["记录未访问原因"]
+    G --> I["HTTP 请求与状态记录"]
+    I -->|有效 HTML| B
+    I --> J["统计与导出"]
+    H --> J
 ```
 
 ### 抓取范围 (`scope`)
@@ -60,7 +70,7 @@ python3 -m pip install -r requirements.txt
 ```
 
 > [!TIP]
-> 核心爬虫、Web 工作台及 CSV / TXT / JSON 导出完全基于 **Python 3.9+ 标准库**，不安装任何第三方依赖也可直接启动。安装 `openpyxl` 后自动启用带图表的 Excel 导出。
+> 核心爬虫、Web 工作台及 CSV / TXT / JSON 导出完全基于 **Python 3.10+ 标准库**，不安装任何第三方依赖也可直接启动。安装 `openpyxl` 后自动启用带图表的 Excel 导出。
 
 ### 2. 启动 Web 工作台
 
@@ -80,14 +90,41 @@ python3 run.py --open
 
 ## 使用指南
 
-### 全站抓取的 JS 链接发现与详情页抽样
+### 选择抽样或逐页验证
 
-「高级设置」内置了以下核心控制项：
+工作台的「高级设置」提供两种快捷设置，均使用两阶段抓取。默认保留每模板 10 页的抽样上限。
 
-- **详情页数量（按 URL 模板抽样）**：在「先抓主结构，再抓详情 (`two_phase`)」模式下，默认对每种泛化 URL 模板（如 `/blog/{year}/{slug}.html`）最多抓取 `10` 条代表详情页（填 `0` 表示不限制）；切换为「仅抓主结构」或「Sitemap 与主结构入口」时自动置为 `0` 并置灰提示「不适用」。请求礼貌间隔默认固定为 `0.2s`（并自动支持 `Retry-After` 与 `Crawl-delay` 自适应退避，如需调整可通过 `.env` 的 `DEFAULT_DELAY` 或 CLI `--delay` 设置）。
-- **发现 JS 异步链接与分类卡片（默认开启）**：爬虫先从 HTML 组件配置中提取分类卡片跳转地址，再按 **JS 渲染策略**（默认 `auto`：覆盖全部主结构页 + SPA/低静态链接动态页；也可切换为 `structure_only` 仅主结构或 `all` 全部含脚本页）复用单 Chromium 会话执行页面脚本并探测卡片导航。URL 明细来源列分别用 `component_link`、`rendered_link` 和 `card_navigation` 标记。
+| 任务 | 建议设置 | 如何判断结果 |
+| --- | --- | --- |
+| 快速盘点站点结构 | 快速盘点 · 每模板 10 页 | 确认发现的 URL 和栏目分布。抽样跳过的地址没有获得本轮页面证据 |
+| 排查漏抓、导出页面核验结果 | 逐页验证 · 不抽样，`detail_per_pattern=0` | 结合请求覆盖率、成功 HTML、失败、待抓和 JS 未完成数量判断覆盖情况 |
+| 只看指定目录 | 选择子目录，核对预览中的路径前缀 | 例如 `/de/offer/` 与 `/mx/community/` 在不同任务目录中续抓 |
 
-例如在入口填写 `https://consumer.huawei.com/de/offer/`，选择「子目录」后，路径前缀会自动填入 `/de/offer/`，也可以手动修改。在「缓存策略」中可选择「续抓」「清空重抓」或「新建任务」。CLI 可用 `--detail-per-pattern`、`--js-links` / `--no-js-links`、`--js-render-mode` 覆盖默认值。浏览器不可用时，爬虫仍会抓取 HTML 和组件配置中可识别的链接，运行概览会单独显示 JS 未完整渲染的页数。
+详情抽样按模板累计已成功访问的详情数。列表及分页不参与抽样。连续同类分页可沿用当前深度，检测到重复结果集后恢复普通深度限制。访问上限、深度、范围和 robots 仍然有效。
+
+**三个上限互相独立**，均可填 0 表示不设该项上限。
+
+- `max_pages` 默认 2,000，限制每轮实际尝试的页面数，包含入口刷新和失败页面。重试、跳转、资源、Sitemap 与接口请求不会逐次扣减该额度。
+- `max_sitemaps` 默认 80，限制每轮检查的 Sitemap 文件数。达到上限会保存剩余清单，续抓优先处理清单。
+- `max_adapter_urls` 默认 0，限制华为社区接口累计发现的不同帖子 URL 数。需要继续发现时应上调此值或设为 0。接口发现的帖子进入与其他来源相同的页面队列。
+
+### 补抓历史任务
+
+先在「高级设置」选择抽样方式和每轮访问上限，再选中目标历史任务，点击「增量补抓」。也可以在顶部输入网址，选择相同范围和「续抓」后开始。续抓保留历史 URL，恢复中断的队列，补入旧库未入队的地址，重新评估抽样与深度限制，重试临时 HTTP 错误和符合当前渲染策略的 JS 失败页。旧记录中没有的字段需要重新访问才会生成。要完整刷新所有历史证据，可选择「新建任务」保留原有结果。
+
+```bash
+# 续抓指定子目录，分批核验已发现的页面
+python3 run.py crawl https://consumer.huawei.com/mx/community/ --scope subpath \
+  --cache-mode supplement --detail-per-pattern 0 --max-pages 2000 --max-sitemaps 80
+```
+
+### JS 链接发现与报告口径
+
+默认先解析 HTML、导航、组件地址和分页标记。JS 的 `auto` 策略对含脚本的主结构、列表、SPA 外壳和有效静态内链较少的页面进行渲染。可以选择 `structure_only`、`all`（所有含脚本的 HTML 页）或 `off`。切换到 `all` 后会安排补查未渲染的历史 HTML。只探测明确的向前分页和加载更多控件，次数有上限。浏览器不可用时保留原始 HTML 结果，并记录 JS 状态和原因。
+
+- 请求覆盖率 `coverage_pct` 为累计尝试请求过的不同 URL 数除以已发现的不同 URL 数，包含失败。100% 仍可能有错误页、非 HTML 或 JS 缺失，也无法证明站内所有 URL 都已被发现。
+- `status` 反映任务是否仍在运行，`finish_reason` 区分队列耗尽、策略或预算限制、部分完成、手动停止与错误。有限额或部分完成时 `progress_pct` 返回 `null`。手动停止保留队列并导出当前数据。
+- 明细分别记录初始状态码、最终地址与状态码、重定向链、来源、跳过原因、原始 HTML 的 Canonical、H1、Description、Meta Robots、hreflang、JSON-LD 类型与内容指纹。JS 渲染后的标题、Canonical、H1 和正文长度单独保留。
 
 ### 单页爬虫模拟
 
@@ -158,12 +195,15 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 | `--mode` | 抓取模式：`two_phase` \| `structure_only` \| `sitemap_only` |
 | `--structure-depth` / `--max-depth` | 阶段一主结构最大深度 / 阶段二全量最大深度 |
 | `--max-pages` / `--detail-per-pattern` | 最大抓取页面数（`0` 不限）/ `two_phase` 模式每模板详情页抽样上限（默认 `10`，`0` 不限） |
+| `--max-sitemaps` / `--max-adapter-urls` | 每轮 Sitemap 文件上限 / 接口累计详情 URL 上限 |
 | `--workers` / `--delay` | 并发线程数 / 请求礼貌延时（秒，默认 `0.2`） |
 | `--js-links` / `--js-render-mode` | 启停 JS 发现 / 渲染策略 `auto` \| `structure_only` \| `all` \| `off` |
 | `--cache-mode` / `--reset` | 缓存策略 `new` \| `supplement` \| `clear`（`--reset` 等同于 `clear`） |
-| `--no-sitemap` / `--respect-robots` | 禁用 Sitemap 解析 / 严格遵守多主机 `robots.txt` 与 `Crawl-delay` |
+| `--no-sitemap` / `--respect-robots` / `--no-respect-robots` | 禁用 Sitemap 解析 / 启用或关闭 robots 规则与 Crawl-delay，默认启用规则 |
 | `--ignore-query` / `--no-adapters` | 忽略查询参数 / 禁用内置站点适配器 |
 | `--output-dir` / `--proxy` / `--no-verify-ssl` | 覆盖输出目录 / HTTP(S) 代理 / 跳过 SSL 校验 |
+
+已有部署会继续使用原有环境变量。升级后请核对 `RESPECT_ROBOTS=true`，并从 `STRIP_QUERY_PARAMS` 中移除可能承载业务参数的 `from` 与 `ref`，重启服务后生效。
 
 #### `.env` 核心配置（完整字段见 [`.env.example`](.env.example)）
 
@@ -176,6 +216,8 @@ python3 run.py crawl https://example.com/ --scope subdomain --workers 8 --max-pa
 | `SPLIT_SUBDOMAIN_OUTPUT` | `true` | 跨子域名模式按单个域名拆分输出文件夹 |
 | `EXPORT_XLSX` | `true` | 生成多 Sheet 图表 Excel（需安装 `openpyxl`） |
 | `DEFAULT_SCOPE` / `DEFAULT_CRAWL_MODE` | `subpath` / `two_phase` | Web 界面与 CLI 的默认范围及模式 |
+| `DEFAULT_MAX_SITEMAPS` / `DEFAULT_MAX_ADAPTER_URLS` | `80` / `0` | Sitemap 文件与接口发现的上限 |
+| `RESPECT_ROBOTS` | `true` | 遵守 robots 规则和 Crawl-delay |
 | `DEFAULT_DETAIL_PER_PATTERN` | `10` | `two_phase` 模式下每种 URL 模板默认抽样详情数 |
 | `JS_RENDER_MODE` | `auto` | JS 渲染策略（`auto` \| `structure_only` \| `all` \| `off`） |
 | `DEFAULT_WORKERS` / `DEFAULT_DELAY` | `6` / `0.2` | 默认并发数与礼貌请求间隔（秒） |

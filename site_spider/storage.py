@@ -5,15 +5,104 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .models import merge_sources, utc_now_iso
-from .scope import ScopePolicy
+from .scope import ScopePolicy, is_pagination_url
 
 _PROTECTED_PAGE_TYPES = ("home", "forum", "gallery", "subforum", "topic")
 _CHUNK_SIZE = 400
+_BASE_FIELDS = (
+    "url", "host", "path", "depth", "phase", "page_type", "l1", "l2", "l3", "url_pattern",
+    "title", "anchor_text", "parent_url", "http_status", "content_type", "outlinks_count",
+    "lastmod", "sources", "extra_json", "is_crawled", "error_msg", "first_seen_at", "crawled_at",
+)
+# One set of defaults for migration, new writes, and read-only views of old databases.
+_ADDED_FIELDS = {
+    "canonical_url": "", "original_status": 0, "final_url": "", "redirect_chain": "[]",
+    "js_status": "", "js_error": "", "rendered_title": "", "rendered_canonical": "",
+    "rendered_h1": "", "rendered_body_length": 0, "content_hash": "", "skip_reason": "",
+    "is_pagination": 0,
+}
+_FIELDS = (*_BASE_FIELDS, *_ADDED_FIELDS)
+_FETCH_FIELDS = (
+    "http_status", "content_type", "outlinks_count", "error_msg", "crawled_at",
+    *(key for key in _ADDED_FIELDS if key not in ("skip_reason", "is_pagination")),
+)
+_JS_INCOMPLETE = "('failed', 'warning', 'skipped')"
+_SKIP_REASONS = {
+    "skipped": "robots", "skipped_pattern_limit": "pattern_limit",
+    "skipped_depth": "depth_limit", "skipped_mode": "mode",
+}
+_REQUESTED = "(u.http_status != 0 OR u.crawled_at != '' OR u.is_crawled = -1)"
+_UNQUEUED = f"NOT {_REQUESTED} AND (q.status IS NULL OR q.status IN ('skipped_depth', 'skipped_mode'))"
+_SAMPLEABLE = "u.phase = 'detail' AND u.page_type IN ('detail', 'topic', 'other')"
+
+
+def _merge_extra_json(old: str, new: str, fetched: int) -> str:
+    """Preserve adapter metadata independently of the most recent page's SEO data."""
+    if not new and (not fetched or not old):
+        return old
+    try:
+        previous = json.loads(old or "{}")
+        incoming = json.loads(new or "{}")
+    except (TypeError, ValueError):
+        return new or old
+    if not isinstance(previous, dict) or not isinstance(incoming, dict):
+        return new or old
+    if fetched:
+        previous.pop("seo", None)
+    else:
+        incoming.pop("seo", None)
+    previous.update(incoming)
+    return json.dumps(previous, ensure_ascii=False) if previous else ""
+
+
+def _upsert_statement() -> str:
+    latest = []
+    for key in ("l1", "l2", "l3"):
+        # Forum names describe the actual category. Keep each adapter level
+        # independently, falling back to a URL segment when the API omitted it.
+        latest.append(f"""{key} = CASE
+            WHEN excluded.{key} = '' THEN urls.{key}
+            WHEN urls.{key} = '' OR instr(excluded.sources, 'adapter:') > 0 THEN excluded.{key}
+            WHEN instr(urls.sources, 'adapter:') > 0 THEN urls.{key}
+            ELSE excluded.{key} END""")
+    for key in _FETCH_FIELDS:
+        replace = "excluded.is_crawled != 0"
+        if key.startswith(("js_", "rendered_")):
+            # A static-only retry does not resolve an earlier JS error.
+            replace += f" AND (excluded.js_status NOT IN ('', 'off', 'not_needed') OR urls.js_status NOT IN {_JS_INCOMPLETE})"
+        latest.append(f"{key} = CASE WHEN {replace} THEN excluded.{key} ELSE urls.{key} END")
+    return f"""
+        INSERT INTO urls ({", ".join(_FIELDS)}) VALUES ({", ".join("?" for _ in _FIELDS)})
+        ON CONFLICT(url) DO UPDATE SET
+            depth = CASE WHEN ? THEN MIN(urls.depth, excluded.depth) ELSE urls.depth END,
+            phase = CASE WHEN urls.phase = 'structure' THEN urls.phase ELSE excluded.phase END,
+            page_type = CASE
+                WHEN urls.page_type IN {_PROTECTED_PAGE_TYPES} OR excluded.page_type = 'other'
+                     OR (urls.is_crawled = 1 AND excluded.is_crawled = 0
+                         AND excluded.page_type NOT IN {_PROTECTED_PAGE_TYPES}) THEN urls.page_type
+                ELSE excluded.page_type END,
+            url_pattern = COALESCE(NULLIF(excluded.url_pattern, ''), urls.url_pattern),
+            title = CASE WHEN excluded.is_crawled != 0 OR (urls.is_crawled = 0 AND excluded.title != '')
+                         THEN excluded.title ELSE urls.title END,
+            anchor_text = COALESCE(NULLIF(urls.anchor_text, ''), excluded.anchor_text),
+            parent_url = COALESCE(NULLIF(urls.parent_url, ''), excluded.parent_url),
+            lastmod = COALESCE(NULLIF(excluded.lastmod, ''), urls.lastmod),
+            sources = merge_sources(urls.sources, excluded.sources),
+            extra_json = merge_extra_json(urls.extra_json, excluded.extra_json, excluded.is_crawled),
+            is_crawled = COALESCE(NULLIF(excluded.is_crawled, 0), urls.is_crawled),
+            is_pagination = MAX(urls.is_pagination, excluded.is_pagination),
+            skip_reason = CASE WHEN excluded.is_crawled != 0 THEN excluded.skip_reason ELSE urls.skip_reason END,
+            {", ".join(latest)}
+    """
+
+
+_UPSERT_SQL = _upsert_statement()
 
 
 class SiteUrlStore:
@@ -26,6 +115,10 @@ class SiteUrlStore:
         self._closed = False
         self._stats_dirty = True
         self._stats_cache: dict[str, Any] | None = None
+        self._retry_js = False
+        self._retry_js_details = True
+        self._rerender_all = False
+        self._resume_limits: tuple[int, int, bool] | None = None
 
         if read_only:
             self._conn = sqlite3.connect(
@@ -35,17 +128,19 @@ class SiteUrlStore:
                 timeout=15.0,
             )
             self._conn.execute("PRAGMA busy_timeout=15000;")
-            self._url_columns = self._inspect_columns("urls")
-            self._queue_columns = self._inspect_columns("crawl_queue")
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
             self._conn.execute("PRAGMA busy_timeout=15000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.create_function("is_pagination_url", 1, is_pagination_url, deterministic=True)
+        self._conn.create_function("merge_sources", 2, merge_sources, deterministic=True)
+        self._conn.create_function("merge_extra_json", 3, _merge_extra_json, deterministic=True)
+        if not read_only:
             self._init_schema()
-            self._url_columns = self._inspect_columns("urls")
-            self._queue_columns = self._inspect_columns("crawl_queue")
+        self._url_columns = self._inspect_columns("urls")
+        self._queue_columns = self._inspect_columns("crawl_queue")
 
     def _inspect_columns(self, table: str) -> set[str]:
         try:
@@ -110,9 +205,6 @@ class SiteUrlStore:
                     updated_at  TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_queue_fetch
-                    ON crawl_queue(status, phase, priority, depth);
-
                 CREATE TABLE IF NOT EXISTS completed_tasks (
                     task_key     TEXT PRIMARY KEY,
                     completed_at TEXT NOT NULL,
@@ -126,13 +218,26 @@ class SiteUrlStore:
                 """
             )
             # Smooth migration for older databases
-            url_cols = self._inspect_columns("urls")
-            if "canonical_url" not in url_cols:
-                self._conn.execute("ALTER TABLE urls ADD COLUMN canonical_url TEXT DEFAULT '';")
-            queue_cols = self._inspect_columns("crawl_queue")
-            if "url_pattern" not in queue_cols:
-                self._conn.execute("ALTER TABLE crawl_queue ADD COLUMN url_pattern TEXT DEFAULT '';")
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                url_cols = self._inspect_columns("urls")
+                for key, default in _ADDED_FIELDS.items():
+                    if key not in url_cols:
+                        typ = "INTEGER" if isinstance(default, int) else "TEXT"
+                        self._conn.execute(f"ALTER TABLE urls ADD COLUMN {key} {typ} DEFAULT {default!r}")
+                if "is_pagination" not in url_cols:
+                    self._conn.execute("UPDATE urls SET is_pagination = is_pagination_url(url)")
+                queue_cols = self._inspect_columns("crawl_queue")
+                if "url_pattern" not in queue_cols:
+                    self._conn.execute("ALTER TABLE crawl_queue ADD COLUMN url_pattern TEXT DEFAULT '';")
+                if "refresh" not in queue_cols:
+                    self._conn.execute("ALTER TABLE crawl_queue ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_queue_work ON crawl_queue(status, refresh, priority, depth)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_queue_phase_work ON crawl_queue(status, phase, refresh, priority, depth)"
+                )
             self._mark_dirty()
 
     def import_legacy_subpath(self, root: Path, policy: ScopePolicy) -> int:
@@ -159,6 +264,8 @@ class SiteUrlStore:
                     rows = src.execute(f"SELECT {names} FROM {table} WHERE in_scope(url)")
                     placeholders = ", ".join("?" for _ in rows.description)
                     self._conn.executemany(f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({placeholders})", rows)
+                    if table == "urls" and "is_pagination" not in columns:
+                        self._conn.execute("UPDATE urls SET is_pagination = 1 WHERE is_pagination_url(url)")
                 self._conn.execute("UPDATE crawl_queue SET status = 'pending' WHERE status = 'in_progress'")
             self._mark_dirty()
             return int(self._conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
@@ -187,74 +294,185 @@ class SiteUrlStore:
             self._mark_dirty()
             return int(cur.rowcount or 0)
 
+    def _js_retry_condition(self, prefix: str = "") -> str:
+        """Use the same eligibility rule for queue recovery, priority and claims."""
+        if not self._retry_js:
+            return "0"
+        conditions = [f"{prefix}js_status IN {_JS_INCOMPLETE}"]
+        if self._rerender_all:
+            conditions.append(
+                f"({prefix}is_crawled = 1 AND {prefix}content_type LIKE '%html%'"
+                f" AND {prefix}js_status IN ('', 'off', 'not_needed'))"
+            )
+        expression = "(" + " OR ".join(conditions) + ")"
+        if not self._retry_js_details:
+            expression += f" AND {prefix}phase = 'structure'"
+            if self._resume_limits:
+                expression += f" AND {prefix}depth <= {int(self._resume_limits[1])}"
+        return f"({expression})"
+
     def prepare_supplement(
         self,
         seed_urls: list[str],
         retry_failed: bool = True,
         refresh_structure: bool = True,
+        max_depth: int = 5,
+        retry_js: bool = True,
+        include_details: bool = True,
+        structure_max_depth: int = 2,
+        retry_js_details: bool = True,
+        rerender_all: bool = False,
     ) -> dict[str, int]:
-        """Prepare existing cache for incremental/supplemental crawl while keeping cached detail pages."""
+        """Recover unfinished work before scheduling low-priority, already visited entry pages."""
         now = utc_now_iso()
-        with self._lock:
+        with self._lock, self._conn:
+            self._retry_js = retry_js
+            self._retry_js_details = retry_js_details
+            self._rerender_all = rerender_all
+            self._resume_limits = max_depth, structure_max_depth, include_details
+            retry_render = self._js_retry_condition()
             cur = self._conn.cursor()
-            # 1. Recover interrupted in_progress tasks & previously pattern-capped items
-            recovered = int(
-                cur.execute(
-                    "UPDATE crawl_queue SET status = 'pending', updated_at = ? "
-                    "WHERE status IN ('in_progress', 'skipped_pattern_limit');",
-                    (now,),
-                ).rowcount
-                or 0
-            )
-            # 2. Retry previously failed pages
-            retried_failed = 0
-            if retry_failed:
-                retried_failed = int(
-                    cur.execute(
-                        "UPDATE crawl_queue SET status = 'pending', updated_at = ? WHERE status = 'failed';",
-                        (now,),
-                    ).rowcount
-                    or 0
-                )
-            # 3. Allow sitemap re-discovery to pick up newly added URLs (existing URLs stay deduplicated)
-            cleared_sitemaps = int(
-                cur.execute("DELETE FROM completed_tasks WHERE task_key LIKE 'sitemap:%';").rowcount or 0
-            )
-            # Repair legacy adapter rows that marked API-only discoveries as crawled without an HTTP fetch.
+            cleared = cur.execute("DELETE FROM completed_tasks WHERE task_key LIKE 'sitemap:%'").rowcount
+            # Older adapters sometimes counted API-only URLs as visited.
             cur.execute(
                 """UPDATE urls SET is_crawled = 0 WHERE is_crawled = 1 AND http_status = 0
                    AND crawled_at = '' AND instr(sources, 'adapter:') > 0"""
             )
-            # 4. Re-queue seed URLs & shallow structure pages (depth <= 1) so newly published links are discovered.
-            refreshed_struct = 0
+            recovered = cur.execute(
+                """UPDATE crawl_queue SET status = 'pending', updated_at = ?
+                   WHERE status = 'in_progress'""", (now,)
+            ).rowcount
+            # Reconsider samples, robots exclusions and previous limits under this run's policy.
+            cur.execute(
+                """UPDATE crawl_queue SET status = 'pending', updated_at = ?
+                   WHERE status IN ('skipped_pattern_limit', 'skipped', 'skipped_depth', 'skipped_mode')
+                      OR (status = 'done' AND url IN (SELECT url FROM urls WHERE is_crawled = 0))""",
+                (now,),
+            )
+            retried = 0
+            if retry_failed:
+                retried = cur.execute(
+                    """UPDATE crawl_queue SET status = 'pending', updated_at = ?
+                       WHERE status = 'failed' OR (status = 'done' AND url IN (
+                           SELECT url FROM urls WHERE is_crawled = -1 AND (http_status IN (408, 425, 429) OR http_status >= 500)
+                       ))""", (now,)
+                ).rowcount
+
+            # Backfill discoveries that never reached the queue, including interrupted writes.
+            backfilled = cur.execute(
+                f"""INSERT OR IGNORE INTO crawl_queue
+                        (url, depth, priority, phase, parent_url, anchor_text, url_pattern, status, updated_at)
+                    SELECT url, depth,
+                           CASE WHEN phase = 'structure' THEN 20
+                                WHEN page_type = 'list' OR is_pagination THEN 45 ELSE 60 END,
+                           phase, parent_url, anchor_text, url_pattern, 'pending', ?
+                    FROM urls WHERE is_crawled = 0
+                        OR (? AND is_crawled = -1 AND (http_status IN (0, 408, 425, 429) OR http_status >= 500))
+                        OR {retry_render}""",
+                (now, retry_failed),
+            ).rowcount
+            js_retries = 0
+            if retry_js:
+                js_retries = cur.execute(
+                    f"""UPDATE crawl_queue SET status = 'pending', updated_at = ?
+                        WHERE status = 'done' AND url IN (
+                            SELECT url FROM urls WHERE {retry_render}
+                        )""", (now,)
+                ).rowcount
+            refreshed = 0
             if refresh_structure:
-                refreshed_struct = int(
-                    cur.execute(
-                        """
-                        UPDATE crawl_queue
-                        SET status = 'pending', updated_at = ?
-                        WHERE phase = 'structure' AND depth <= 1 AND status = 'done';
-                        """,
-                        (now,),
-                    ).rowcount
-                    or 0
-                )
-            for seed in seed_urls:
+                refreshed = cur.execute(
+                    """UPDATE crawl_queue SET status = 'pending', updated_at = ?
+                       WHERE phase = 'structure' AND depth <= 1 AND status = 'done'
+                       AND url IN (SELECT url FROM urls WHERE is_crawled = 1)""", (now,)
+                ).rowcount
+            cur.executemany(
+                """UPDATE crawl_queue SET status = 'pending', phase = 'structure', priority = 0,
+                       depth = 0, updated_at = ? WHERE url = ?""", [(now, seed) for seed in seed_urls]
+            )
+            # Restore structural entry points if a later run raises the structure depth.
+            cur.execute(
+                """UPDATE crawl_queue SET phase = 'detail', priority = 30
+                   WHERE status = 'pending' AND depth > 0
+                   AND url IN (SELECT url FROM urls WHERE is_pagination = 1)"""
+            )
+            cur.execute(
+                """UPDATE urls SET page_type = 'list', phase = 'detail'
+                   WHERE is_pagination = 1 AND depth > 0 AND (phase != 'detail' OR page_type != 'list')"""
+            )
+            cur.execute(
+                """UPDATE crawl_queue SET phase = 'structure', priority = 20
+                   WHERE status = 'pending' AND phase = 'detail' AND depth <= ? AND url IN (
+                       SELECT url FROM urls WHERE page_type IN ('section', 'home', 'static', 'list', 'forum', 'gallery', 'subforum')
+                       AND is_pagination = 0
+                   )""", (min(structure_max_depth, max_depth),)
+            )
+            cur.execute(
+                """UPDATE urls SET phase = 'structure' WHERE phase != 'structure' AND url IN (
+                       SELECT url FROM crawl_queue WHERE status = 'pending' AND phase = 'structure'
+                   )"""
+            )
+            # The structure limit bounds stage one only. Deeper sections can still
+            # be fetched in stage two, without being sampled as detail pages.
+            if include_details:
                 cur.execute(
-                    """
-                    UPDATE crawl_queue
-                    SET status = 'pending', phase = 'structure', priority = 0, updated_at = ?
-                    WHERE url = ?;
-                    """,
-                    (now, seed),
+                    """UPDATE crawl_queue SET phase = 'detail', priority = 45
+                       WHERE status = 'pending' AND phase = 'structure' AND depth > ? AND depth <= ?""",
+                    (structure_max_depth, max_depth),
                 )
-            self._conn.commit()
+                cur.execute(
+                    """UPDATE urls SET phase = 'detail' WHERE phase = 'structure' AND url IN (
+                           SELECT url FROM crawl_queue WHERE status = 'pending' AND phase = 'detail'
+                           AND depth > ? AND depth <= ?
+                       )""", (structure_max_depth, max_depth)
+                )
+            # Drop leftover render-only retries from a prior run when rendering
+            # is disabled for that page now. Preserve the previous JS evidence.
+            cur.execute(
+                f"""UPDATE crawl_queue SET status = 'done'
+                    WHERE status = 'pending' AND phase = 'detail' AND url IN (
+                        SELECT url FROM urls WHERE is_crawled = 1 AND NOT {retry_render}
+                    )"""
+            )
+            # Preserve the indexed queue order across rediscovery. New URLs come
+            # before retries (1), then routine refreshes (2). A failing, high
+            # priority seed must not monopolize a one-page budget on every run.
+            cur.execute(
+                f"""UPDATE crawl_queue SET refresh = CASE
+                        WHEN url IN (SELECT url FROM urls WHERE is_crawled = 0) THEN 0
+                        WHEN url IN (SELECT url FROM urls WHERE is_crawled = 1 AND NOT {retry_render}) THEN 2
+                        ELSE 1 END
+                    WHERE status = 'pending'"""
+            )
+            cur.execute(
+                """UPDATE crawl_queue SET status = 'skipped_depth'
+                   WHERE status = 'pending' AND (depth > ? OR (phase = 'structure' AND depth > ?))""",
+                (max_depth, structure_max_depth),
+            )
+            if not include_details:
+                cur.execute(
+                    """UPDATE crawl_queue SET status = 'skipped_mode'
+                       WHERE status = 'pending' AND phase != 'structure'"""
+                )
+            for status, reason in [("pending", ""), ("skipped_depth", "depth_limit"), ("skipped_mode", "mode")]:
+                cur.execute(
+                    """UPDATE urls SET skip_reason = ? WHERE skip_reason != ?
+                       AND url IN (SELECT url FROM crawl_queue WHERE status = ?)""", (reason, reason, status)
+                )
+            pending, deferred = cur.execute(
+                """SELECT COUNT(CASE WHEN refresh < 2 THEN 1 END), COUNT(CASE WHEN refresh = 2 THEN 1 END)
+                   FROM crawl_queue WHERE status = 'pending'"""
+            ).fetchone()
             self._mark_dirty()
         return {
             "recovered_in_progress": recovered,
-            "retried_failed": retried_failed,
-            "cleared_sitemaps": cleared_sitemaps,
-            "refreshed_structure": refreshed_struct,
+            "retried_failed": retried,
+            "cleared_sitemaps": cleared,
+            "refreshed_structure": refreshed,
+            "retried_js": js_retries,
+            "backfilled": backfilled,
+            "pending_work": pending,
+            "deferred_refresh": deferred,
         }
 
     def set_meta(self, key: str, value: Any) -> None:
@@ -324,146 +542,79 @@ class SiteUrlStore:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
 
+    def adapter_topic_urls(self) -> set[str]:
+        with self._lock:
+            return {
+                row[0] for row in self._conn.execute(
+                    "SELECT url FROM urls WHERE page_type = 'topic' AND instr(sources, 'adapter:') > 0"
+                )
+            }
+
     def count_crawled_details_by_pattern(self) -> dict[str, int]:
-        """Count already-crawled detail pages grouped by generalized url_pattern."""
+        """Only genuinely sampled detail pages consume the persistent template budget."""
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT url_pattern, COUNT(*)
-                FROM urls
-                WHERE phase != 'structure' AND is_crawled = 1 AND url_pattern != ''
-                GROUP BY url_pattern;
-                """
+                f"""SELECT url_pattern, COUNT(*) FROM urls u
+                    WHERE {_SAMPLEABLE} AND is_crawled = 1 AND url_pattern != ''
+                    AND {self._url_field("is_pagination")} = 0
+                    GROUP BY url_pattern"""
             ).fetchall()
         return {str(r[0]): int(r[1]) for r in rows}
 
     def upsert_urls(self, rows: list[dict[str, Any]], max_urls: int = 0) -> int:
-        """Batch-insert or enrich discovered URLs with source merging and structure promotion."""
+        """Merge discoveries; a fetch replaces its complete previous observation, including zeros."""
         if not rows:
             return 0
         now = utc_now_iso()
-        protected_sql = ", ".join(f"'{t}'" for t in _PROTECTED_PAGE_TYPES)
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.cursor()
-            existing_map: dict[str, tuple[str, str, int, int]] = {}
-            unique_urls = list(dict.fromkeys(r["url"] for r in rows))
-            for i in range(0, len(unique_urls), _CHUNK_SIZE):
-                chunk = unique_urls[i : i + _CHUNK_SIZE]
-                ph = ",".join("?" for _ in chunk)
-                for row in cur.execute(
-                    f"SELECT url, sources, phase, depth, is_crawled FROM urls WHERE url IN ({ph});",
-                    chunk,
-                ).fetchall():
-                    existing_map[str(row[0])] = (str(row[1] or ""), str(row[2] or "detail"), int(row[3] or 0), int(row[4] or 0))
+            if max_urls:
+                remaining = max(0, max_urls - cur.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
+                candidates = list(dict.fromkeys(r["url"] for r in rows))
+                known: set[str] = set()
+                for i in range(0, len(candidates), _CHUNK_SIZE):
+                    chunk = candidates[i:i + _CHUNK_SIZE]
+                    slots = ",".join("?" for _ in chunk)
+                    known.update(x[0] for x in cur.execute(f"SELECT url FROM urls WHERE url IN ({slots})", chunk))
+                for url in candidates:
+                    if not remaining:
+                        break
+                    if url not in known:
+                        known.add(url)
+                        remaining -= 1
+                rows = [r for r in rows if r["url"] in known]
 
-            remaining = max_urls - int(cur.execute("SELECT COUNT(*) FROM urls").fetchone()[0]) if max_urls else None
-            count = 0
-            params_batch: list[tuple[Any, ...]] = []
-            for r in rows:
-                url = r["url"]
-                existing = existing_map.get(url)
-                if existing is None and remaining is not None:
-                    if remaining <= 0:
-                        continue
-                    remaining -= 1
-                merged_src = merge_sources(existing[0] if existing else "", r.get("source", ""))
+            def prepare(r: dict[str, Any]) -> tuple[Any, ...]:
+                item = {**_ADDED_FIELDS, **r}
+                item["sources"] = merge_sources("", r.get("source", ""))
+                item["first_seen_at"] = now
+                item["phase"] = r.get("phase") or "detail"
+                item["page_type"] = r.get("page_type") or "other"
+                item["path"] = r.get("path") or "/"
+                item["is_pagination"] = int(bool(
+                    r.get("is_pagination") or r.get("source") == "pagination" or is_pagination_url(r["url"])
+                ))
+                for key in ("extra_json", "redirect_chain"):
+                    if isinstance(item.get(key), (list, dict)):
+                        item[key] = json.dumps(item[key], ensure_ascii=False)
+                if item.get("extra_json") and '"seo"' in item["extra_json"] and (
+                    r.get("is_crawled") == -1 or "html" not in (r.get("content_type") or "").lower()
+                ):
+                    item["extra_json"] = _merge_extra_json("", item["extra_json"], 0)
+                for key in ("depth", "http_status", "outlinks_count", "is_crawled", "original_status", "rendered_body_length"):
+                    item[key] = int(item.get(key) or 0)
+                return (*("" if item.get(key) is None else item[key] for key in _FIELDS), "depth" in r)
 
-                incoming_phase = r.get("phase") or "detail"
-                if existing is not None:
-                    final_phase = "structure" if (existing[1] == "structure" or incoming_phase == "structure") else incoming_phase
-                    final_depth = min(existing[2], int(r.get("depth", existing[2])))
-                else:
-                    final_phase = incoming_phase
-                    final_depth = int(r.get("depth", 0))
-
-                # Keep in-batch state coherent when the same URL appears multiple times in rows
-                existing_map[url] = (merged_src, final_phase, final_depth, int(r.get("is_crawled") or (existing[3] if existing else 0)))
-
-                extra_raw = r.get("extra_json", "")
-                if isinstance(extra_raw, dict):
-                    extra_raw = json.dumps(extra_raw, ensure_ascii=False)
-
-                params_batch.append(
-                    (
-                        url,
-                        str(r.get("host") or ""),
-                        str(r.get("path") or "/"),
-                        final_depth,
-                        final_phase,
-                        str(r.get("page_type") or "other"),
-                        str(r.get("l1") or ""),
-                        str(r.get("l2") or ""),
-                        str(r.get("l3") or ""),
-                        str(r.get("url_pattern") or ""),
-                        str(r.get("title") or ""),
-                        str(r.get("anchor_text") or ""),
-                        str(r.get("parent_url") or ""),
-                        str(r.get("canonical_url") or ""),
-                        int(r.get("http_status") or 0),
-                        str(r.get("content_type") or ""),
-                        int(r.get("outlinks_count") or 0),
-                        str(r.get("lastmod") or ""),
-                        merged_src,
-                        str(extra_raw or ""),
-                        int(r.get("is_crawled") or 0),
-                        str(r.get("error_msg") or ""),
-                        now,
-                        str(r.get("crawled_at") or ""),
-                        final_depth,
-                        final_phase,
-                        merged_src,
-                    )
-                )
-                count += 1
-
-            if params_batch:
-                cur.executemany(
-                    f"""
-                    INSERT INTO urls (
-                        url, host, path, depth, phase, page_type,
-                        l1, l2, l3, url_pattern, title, anchor_text,
-                        parent_url, canonical_url, http_status, content_type, outlinks_count,
-                        lastmod, sources, extra_json, is_crawled, error_msg,
-                        first_seen_at, crawled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(url) DO UPDATE SET
-                        depth = ?,
-                        phase = ?,
-                        page_type = CASE
-                            WHEN urls.page_type IN ({protected_sql}) THEN urls.page_type
-                            WHEN excluded.page_type != '' AND excluded.page_type != 'other' THEN excluded.page_type
-                            ELSE urls.page_type
-                        END,
-                        l1 = CASE WHEN excluded.l1 != '' THEN excluded.l1 ELSE urls.l1 END,
-                        l2 = CASE WHEN excluded.l2 != '' THEN excluded.l2 ELSE urls.l2 END,
-                        l3 = CASE WHEN excluded.l3 != '' THEN excluded.l3 ELSE urls.l3 END,
-                        url_pattern = CASE WHEN excluded.url_pattern != '' THEN excluded.url_pattern ELSE urls.url_pattern END,
-                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE urls.title END,
-                        anchor_text = CASE WHEN urls.anchor_text = '' AND excluded.anchor_text != '' THEN excluded.anchor_text ELSE urls.anchor_text END,
-                        parent_url = CASE WHEN urls.parent_url = '' AND excluded.parent_url != '' THEN excluded.parent_url ELSE urls.parent_url END,
-                        canonical_url = CASE WHEN excluded.canonical_url != '' THEN excluded.canonical_url ELSE urls.canonical_url END,
-                        http_status = CASE WHEN excluded.http_status > 0 THEN excluded.http_status ELSE urls.http_status END,
-                        content_type = CASE WHEN excluded.content_type != '' THEN excluded.content_type ELSE urls.content_type END,
-                        outlinks_count = CASE WHEN excluded.outlinks_count > urls.outlinks_count THEN excluded.outlinks_count ELSE urls.outlinks_count END,
-                        lastmod = CASE WHEN excluded.lastmod != '' THEN excluded.lastmod ELSE urls.lastmod END,
-                        sources = ?,
-                        extra_json = CASE WHEN excluded.extra_json != '' THEN excluded.extra_json ELSE urls.extra_json END,
-                        is_crawled = CASE WHEN excluded.is_crawled != 0 THEN excluded.is_crawled ELSE urls.is_crawled END,
-                        error_msg = CASE WHEN excluded.is_crawled = 1 THEN '' WHEN excluded.error_msg != '' THEN excluded.error_msg ELSE urls.error_msg END,
-                        crawled_at = CASE WHEN excluded.crawled_at != '' THEN excluded.crawled_at ELSE urls.crawled_at END;
-                    """,
-                    params_batch,
-                )
-            self._conn.commit()
+            cur.executemany(_UPSERT_SQL, (prepare(row) for row in rows))
             self._mark_dirty()
-            return count
+            return len(rows)
 
     def enqueue_many(self, items: list[dict[str, Any]]) -> int:
         """Batch-add URLs to persistent crawl queue; promotes pending items to structure if higher priority."""
         if not items:
             return 0
         now = utc_now_iso()
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.cursor()
             existing_map: dict[str, tuple[str, str, int, int, str]] = {}
             unique_urls = list(dict.fromkeys(it["url"] for it in items))
@@ -491,6 +642,14 @@ class SiteUrlStore:
                 depth = int(it.get("depth", 0))
                 priority = int(it.get("priority", 50))
                 phase = str(it.get("phase", "detail"))
+                if self._resume_limits:
+                    max_depth, structure_depth, include_details = self._resume_limits
+                    if depth > max_depth:
+                        continue
+                    if depth > structure_depth:
+                        phase = "detail"
+                    if phase != "structure" and not include_details:
+                        continue
                 parent_url = str(it.get("parent_url", ""))
                 anchor_text = str(it.get("anchor_text", ""))
                 url_pattern = str(it.get("url_pattern", ""))
@@ -500,12 +659,13 @@ class SiteUrlStore:
                     to_insert.append((url, depth, priority, phase, parent_url, anchor_text, url_pattern, now))
                     existing_map[url] = ("pending", phase, priority, depth, url_pattern)
                     added += 1
-                elif existing[0] == "pending":
-                    new_phase = "structure" if (existing[1] == "structure" or phase == "structure") else phase
+                elif existing[0] in ("pending", "skipped_depth", "skipped_mode"):
+                    promote = phase == "structure" or (existing[0] == "pending" and existing[1] == "structure")
+                    new_phase = "structure" if promote else phase
                     new_prio = min(existing[2], priority)
                     new_depth = min(existing[3], depth)
                     new_pat = existing[4] or url_pattern
-                    if (new_phase, new_prio, new_depth, new_pat) != (existing[1], existing[2], existing[3], existing[4]):
+                    if existing[0] != "pending" or (new_phase, new_prio, new_depth, new_pat) != (existing[1], existing[2], existing[3], existing[4]):
                         to_update.append((new_phase, new_prio, new_depth, new_pat, now, url))
                         existing_map[url] = ("pending", new_phase, new_prio, new_depth, new_pat)
 
@@ -522,76 +682,130 @@ class SiteUrlStore:
                 cur.executemany(
                     """
                     UPDATE crawl_queue
-                    SET phase = ?, priority = ?, depth = ?, url_pattern = ?, updated_at = ?
-                    WHERE url = ? AND status = 'pending';
+                    SET phase = ?, priority = ?, depth = ?, url_pattern = ?, updated_at = ?, status = 'pending'
+                    WHERE url = ? AND status IN ('pending', 'skipped_depth', 'skipped_mode');
                     """,
                     to_update,
                 )
-            self._conn.commit()
+            if to_insert or to_update:
+                cur.executemany(
+                    "UPDATE urls SET skip_reason = '' WHERE url = ? AND skip_reason != ''",
+                    [(row[0],) for row in to_insert] + [(row[-1],) for row in to_update],
+                )
             self._mark_dirty()
             return added
 
-    def pop_next_batch(self, phase: str | None, batch_size: int = 1) -> list[dict[str, Any]]:
-        """Atomically claim next pending URL(s) from the persistent queue."""
-        now = utc_now_iso()
-        has_pat = "url_pattern" in self._queue_columns
-        pat_col = "url_pattern" if has_pat else "''"
-        with self._lock:
-            cur = self._conn.cursor()
-            if phase:
-                rows = cur.execute(
-                    f"""
-                    SELECT url, depth, priority, phase, parent_url, anchor_text, {pat_col}
-                    FROM crawl_queue
-                    WHERE status = 'pending' AND phase = ?
-                    ORDER BY priority ASC, depth ASC, rowid ASC
-                    LIMIT ?;
-                    """,
-                    (phase, batch_size),
-                ).fetchall()
-            else:
-                rows = cur.execute(
-                    f"""
-                    SELECT url, depth, priority, phase, parent_url, anchor_text, {pat_col}
-                    FROM crawl_queue
-                    WHERE status = 'pending'
-                    ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
-                             priority ASC, depth ASC, rowid ASC
-                    LIMIT ?;
-                    """,
-                    (batch_size,),
-                ).fetchall()
+    def pop_seed(self, url: str) -> dict[str, Any] | None:
+        """Fetch only the requested seed. Never substitute another queue item."""
+        rows = self._claim_pending("q.url = ?", [url], 1)
+        return rows[0] if rows else None
+
+    def pop_next_batch(
+        self, phase: str | None, batch_size: int = 1, *, defer_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params = []
+        if phase:
+            clauses.append("q.phase = ?")
+            params.append(phase)
+        if defer_refresh:
+            # A phase-limited pass must not spend the remaining budget on a
+            # retry while a different phase still has never-requested pages.
+            clauses.append("q.refresh = 0")
+        return self._claim_pending(" AND ".join(clauses) or "1", params, batch_size)
+
+    def _claim_pending(self, where: str, params: list[str], batch_size: int) -> list[dict[str, Any]]:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                f"""SELECT q.url, q.depth, q.priority, q.phase, q.parent_url, q.anchor_text,
+                           COALESCE(NULLIF(q.url_pattern, ''), u.url_pattern, ''), u.is_pagination, u.page_type,
+                           {self._js_retry_condition("u.")}, u.is_crawled = 1, q.refresh
+                    FROM crawl_queue q LEFT JOIN urls u ON u.url = q.url
+                    WHERE q.status = 'pending' AND {where}
+                    ORDER BY q.refresh, q.priority, q.depth, q.rowid LIMIT ?""",
+                [*params, max(0, batch_size)],
+            ).fetchall()
             if not rows:
                 return []
-            urls = [r[0] for r in rows]
-            placeholders = ",".join("?" for _ in urls)
-            cur.execute(
-                f"UPDATE crawl_queue SET status = 'in_progress', updated_at = ? WHERE url IN ({placeholders});",
-                [now] + urls,
+            now = utc_now_iso()
+            self._conn.executemany(
+                "UPDATE crawl_queue SET status = 'in_progress', updated_at = ? WHERE url = ?",
+                [(now, row[0]) for row in rows],
             )
-            self._conn.commit()
             self._mark_dirty()
             return [
                 {
-                    "url": r[0],
-                    "depth": int(r[1]),
-                    "priority": int(r[2]),
-                    "phase": r[3],
-                    "parent_url": r[4],
-                    "anchor_text": r[5],
-                    "url_pattern": str(r[6] or ""),
+                    "url": r[0], "depth": int(r[1]), "priority": int(r[2]), "phase": r[3],
+                    "parent_url": r[4], "anchor_text": r[5], "url_pattern": r[6],
+                    "is_pagination": bool(r[7]) if r[7] is not None else is_pagination_url(r[0]),
+                    "page_type": r[8] or "other", "retry_js": self._retry_js and bool(r[9]),
+                    "already_crawled": bool(r[10]), "refresh": r[11] == 2,
                 }
                 for r in rows
             ]
 
-    def mark_queue_status(self, url: str, status: str) -> None:
-        with self._lock:
+    def skip_pending_pattern(self, pattern: str) -> int:
+        """Skip a confirmed full pattern in one transaction, preserving list pages and JS retries."""
+        if not pattern:
+            return 0
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                f"""UPDATE crawl_queue SET status = 'skipped_pattern_limit', updated_at = ?
+                    WHERE status = 'pending' AND phase = 'detail' AND url IN (
+                        SELECT u.url FROM urls u WHERE u.url_pattern = ? AND {_SAMPLEABLE}
+                        AND u.is_crawled != 1 AND u.is_pagination = 0
+                        AND u.js_status NOT IN {_JS_INCOMPLETE}
+                    )""", (utc_now_iso(), pattern)
+            ).rowcount
+            if changed:
+                self._conn.execute(
+                    """UPDATE urls SET skip_reason = 'pattern_limit'
+                       WHERE url_pattern = ? AND EXISTS (
+                           SELECT 1 FROM crawl_queue q WHERE q.url = urls.url AND q.status = 'skipped_pattern_limit'
+                       )""", (pattern,)
+                )
+                self._mark_dirty()
+            return changed
+
+    def mark_queue_status(self, url: str, status: str, skip_reason: str | None = None) -> None:
+        reason = _SKIP_REASONS.get(status, "") if skip_reason is None else skip_reason
+        with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE crawl_queue SET status = ?, updated_at = ? WHERE url = ?;",
                 (status, utc_now_iso(), url),
             )
-            self._conn.commit()
+            self._conn.execute(
+                "UPDATE urls SET skip_reason = ? WHERE url = ? AND skip_reason != ?", (reason, url, reason)
+            )
             self._mark_dirty()
+
+    def _url_field(self, name: str) -> str:
+        if name in self._url_columns:
+            return f"u.{name}"
+        if name == "is_pagination":
+            return "is_pagination_url(u.url)"
+        return repr(_ADDED_FIELDS.get(name, ""))
+
+    @property
+    def _joined_tables(self) -> str:
+        if "status" not in self._queue_columns:
+            return "urls u LEFT JOIN (SELECT NULL AS status) q ON 0"
+        return "urls u LEFT JOIN crawl_queue q ON q.url = u.url"
+
+    @property
+    def _select_columns(self) -> str:
+        columns = [f"{self._url_field(key)} AS {key}" for key in _FIELDS]
+        columns.append("COALESCE(q.status, 'unqueued') AS queue_status")
+        return ", ".join(columns)
+
+    @property
+    def _is_redirect(self) -> str:
+        return (
+            f"({self._url_field('original_status')} IN (301,302,303,307,308)"
+            f" OR {self._url_field('redirect_chain')} NOT IN ('', '[]')"
+            f" OR {self._url_field('final_url')} NOT IN ('', u.url))"
+        )
 
     def get_stats(self) -> dict[str, Any]:
         """Compute live crawl counters using compact SQL aggregations with write-invalidated caching."""
@@ -603,36 +817,28 @@ class SiteUrlStore:
                     "by_host": dict(self._stats_cache["by_host"]),
                 }
             cur = self._conn.cursor()
-            url_row = cur.execute(
-                """
-                SELECT
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN is_crawled = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN is_crawled = -1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN phase = 'structure' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN instr(sources, 'sitemap') > 0 THEN 1 ELSE 0 END), 0)
-                FROM urls;
-                """
+            counts = cur.execute(
+                f"""SELECT COUNT(*) AS discovered_urls,
+                    COUNT(CASE WHEN {_REQUESTED} THEN 1 END) AS requested_urls,
+                    COUNT(CASE WHEN u.is_crawled = 1 AND u.http_status != 0 THEN 1 END) AS crawled_pages,
+                    COUNT(CASE WHEN u.is_crawled = -1 THEN 1 END) AS failed_pages,
+                    COUNT(CASE WHEN u.phase = 'structure' THEN 1 END) AS structure_urls,
+                    COUNT(CASE WHEN instr(u.sources, 'sitemap') > 0 THEN 1 END) AS sitemap_urls,
+                    COUNT(CASE WHEN {_UNQUEUED} THEN 1 END) AS unqueued_urls,
+                    COUNT(CASE WHEN q.status = 'skipped' THEN 1 END) AS skipped_robots,
+                    COUNT(CASE WHEN {self._url_field('js_status')} IN {_JS_INCOMPLETE} THEN 1 END) AS js_incomplete_pages,
+                    COUNT(CASE WHEN u.is_crawled = 1 AND u.http_status != 0 AND u.content_type LIKE '%html%' THEN 1 END) AS html_pages,
+                    COUNT(CASE WHEN {self._is_redirect} THEN 1 END) AS redirect_urls,
+                    COUNT(CASE WHEN q.status = 'skipped_pattern_limit' THEN 1 END) AS skipped_by_pattern_limit
+                    FROM {self._joined_tables}"""
             ).fetchone()
-            total_urls = int(url_row[0] or 0)
-            crawled_ok = int(url_row[1] or 0)
-            failed_pages = int(url_row[2] or 0)
-            structure_urls = int(url_row[3] or 0)
-            sitemap_urls = int(url_row[4] or 0)
-            detail_urls = max(0, total_urls - structure_urls)
-
-            q_row = cur.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE WHEN status = 'pending' AND phase = 'structure' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'pending' AND phase != 'structure' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'skipped_pattern_limit' THEN 1 ELSE 0 END), 0)
-                FROM crawl_queue;
-                """
-            ).fetchone()
-            pending_structure = int(q_row[0] or 0)
-            pending_detail = int(q_row[1] or 0)
-            skipped_pattern_limit = int(q_row[2] or 0)
+            summary = dict(zip((column[0] for column in cur.description), counts))
+            summary["detail_urls"] = summary["discovered_urls"] - summary["structure_urls"]
+            pending = {}
+            if "status" in self._queue_columns:
+                pending = dict(cur.execute(
+                    "SELECT phase, COUNT(*) FROM crawl_queue WHERE status = 'pending' GROUP BY phase"
+                ))
 
             l1_count = int(
                 cur.execute("SELECT COUNT(DISTINCT l1) FROM urls WHERE l1 != '';").fetchone()[0]
@@ -661,15 +867,9 @@ class SiteUrlStore:
             }
 
             result = {
-                "discovered_urls": total_urls,
-                "crawled_pages": crawled_ok,
-                "failed_pages": failed_pages,
-                "structure_urls": structure_urls,
-                "detail_urls": detail_urls,
-                "sitemap_urls": sitemap_urls,
-                "pending_structure": pending_structure,
-                "pending_detail": pending_detail,
-                "skipped_by_pattern_limit": skipped_pattern_limit,
+                **summary,
+                "pending_structure": pending.get("structure", 0),
+                "pending_detail": pending.get("detail", 0),
                 "l1_count": l1_count,
                 "l2_count": l2_count,
                 "l3_count": l3_count,
@@ -897,130 +1097,70 @@ class SiteUrlStore:
         params: list[Any] = []
 
         if search.strip():
-            like = f"%{search.strip()}%"
-            clauses.append("(url LIKE ? OR title LIKE ? OR url_pattern LIKE ? OR error_msg LIKE ?)")
-            params.extend([like, like, like, like])
-        if phase.strip():
-            clauses.append("phase = ?")
-            params.append(phase.strip())
-        if page_type.strip():
-            clauses.append("page_type = ?")
-            params.append(page_type.strip())
-        if l1.strip():
-            clauses.append("l1 = ?")
-            params.append(l1.strip())
-        if l2.strip():
-            clauses.append("l2 = ?")
-            params.append(l2.strip())
-        if l3.strip():
-            clauses.append("l3 = ?")
-            params.append(l3.strip())
-        if host.strip():
-            clauses.append("host = ?")
-            params.append(host.strip())
-        state_val = crawl_state.strip().lower()
-        if only_crawled or state_val == "crawled":
-            clauses.append("is_crawled = 1")
-        elif state_val == "failed":
-            clauses.append("(is_crawled = -1 OR http_status >= 400)")
-        elif state_val == "pending":
-            clauses.append("is_crawled = 0")
+            clauses.append("(u.url LIKE ? OR u.title LIKE ? OR u.url_pattern LIKE ? OR u.error_msg LIKE ?)")
+            params.extend([f"%{search.strip()}%"] * 4)
+        for key, value in (("phase", phase), ("page_type", page_type), ("l1", l1),
+                           ("l2", l2), ("l3", l3), ("host", host)):
+            if value.strip():
+                clauses.append(f"u.{key} = ?")
+                params.append(value.strip())
+        filters = {
+            "requested": _REQUESTED,
+            "crawled": "u.is_crawled = 1 AND u.http_status != 0",
+            "failed": "(u.is_crawled = -1 OR u.http_status >= 400)",
+            "pending": "q.status = 'pending'",
+            "in_progress": "q.status = 'in_progress'",
+            "unqueued": f"({_UNQUEUED})",
+            "skipped_pattern_limit": "q.status = 'skipped_pattern_limit'",
+            "skipped": "q.status = 'skipped'",
+            "skipped_depth": "q.status = 'skipped_depth'",
+            "skipped_mode": "q.status = 'skipped_mode'",
+            "js_incomplete": f"{self._url_field('js_status')} IN {_JS_INCOMPLETE}",
+            "redirected": self._is_redirect,
+        }
+        state = "crawled" if only_crawled else crawl_state.strip().lower()
+        if state in filters:
+            clauses.append(filters[state])
 
-        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        offset = (page - 1) * page_size
-        canon_col = "canonical_url" if "canonical_url" in self._url_columns else "''"
-
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        source = f"FROM {self._joined_tables}{where}"
         with self._lock:
             cur = self._conn.cursor()
-            total = int(cur.execute(f"SELECT COUNT(*) FROM urls{where_sql};", params).fetchone()[0])
+            total = int(cur.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0])
             rows = cur.execute(
-                f"""
-                SELECT url, host, path, depth, phase, page_type,
-                       l1, l2, l3, url_pattern, title, anchor_text,
-                       parent_url, {canon_col}, http_status, outlinks_count, sources,
-                       is_crawled, error_msg, first_seen_at, crawled_at
-                FROM urls{where_sql}
-                ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
-                         depth ASC, rowid DESC
-                LIMIT ? OFFSET ?;
-                """,
-                params + [page_size, offset],
+                f"""SELECT {self._select_columns} {source}
+                    ORDER BY CASE WHEN u.phase = 'structure' THEN 0 ELSE 1 END, u.depth, u.rowid DESC
+                    LIMIT ? OFFSET ?""",
+                params + [page_size, (page - 1) * page_size],
             ).fetchall()
-
-        items = [
-            {
-                "url": r[0],
-                "host": r[1],
-                "path": r[2],
-                "depth": r[3],
-                "phase": r[4],
-                "page_type": r[5],
-                "l1": r[6],
-                "l2": r[7],
-                "l3": r[8],
-                "url_pattern": r[9],
-                "title": r[10] or r[11],
-                "anchor_text": r[11],
-                "parent_url": r[12],
-                "canonical_url": r[13],
-                "http_status": r[14],
-                "outlinks_count": r[15],
-                "sources": r[16],
-                "is_crawled": r[17],
-                "error_msg": r[18],
-                "first_seen_at": r[19],
-                "crawled_at": r[20],
-            }
-            for r in rows
-        ]
         return {
             "total": total,
             "page": page,
             "page_size": page_size,
-            "items": items,
+            "items": [dict(zip((*_FIELDS, "queue_status"), row)) for row in rows],
         }
 
-    def fetch_all_rows(self, host_filter: str | None = None) -> list[dict[str, Any]]:
-        """Read all stored URLs (optionally filtered to a single host) for export."""
-        canon_col = "canonical_url" if "canonical_url" in self._url_columns else "''"
-        with self._lock:
-            if host_filter:
-                rows = self._conn.execute(
-                    f"""
-                    SELECT url, host, path, depth, phase, page_type,
-                           l1, l2, l3, url_pattern, title, anchor_text,
-                           parent_url, {canon_col}, http_status, content_type, outlinks_count,
-                           lastmod, sources, extra_json, is_crawled, error_msg,
-                           first_seen_at, crawled_at
-                    FROM urls
-                    WHERE host = ?
-                    ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
-                             l1 ASC, l2 ASC, l3 ASC, depth ASC, url ASC;
-                    """,
-                    (host_filter,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    f"""
-                    SELECT url, host, path, depth, phase, page_type,
-                           l1, l2, l3, url_pattern, title, anchor_text,
-                           parent_url, {canon_col}, http_status, content_type, outlinks_count,
-                           lastmod, sources, extra_json, is_crawled, error_msg,
-                           first_seen_at, crawled_at
-                    FROM urls
-                    ORDER BY CASE WHEN phase = 'structure' THEN 0 ELSE 1 END,
-                             host ASC, l1 ASC, l2 ASC, l3 ASC, depth ASC, url ASC;
-                    """
-                ).fetchall()
+    def iter_rows(self, host_filter: str | None = None, batch_size: int = 1000) -> Iterator[dict[str, Any]]:
+        """Stream a consistent export snapshot without holding the crawler's write lock."""
+        where = "WHERE u.host = ?" if host_filter else ""
+        params = (host_filter,) if host_filter else ()
+        sql = f"""SELECT {self._select_columns} FROM {self._joined_tables} {where}
+                  ORDER BY CASE WHEN u.phase = 'structure' THEN 0 ELSE 1 END,
+                           u.host, u.l1, u.l2, u.l3, u.depth, u.url"""
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as conn:
+            conn.create_function("is_pagination_url", 1, is_pagination_url, deterministic=True)
+            cursor = conn.execute(sql, params)
+            keys = (*_FIELDS, "queue_status")
+            while batch := cursor.fetchmany(max(1, batch_size)):
+                for row in batch:
+                    yield dict(zip(keys, row))
 
-        keys = [
-            "url", "host", "path", "depth", "phase", "page_type",
-            "l1", "l2", "l3", "url_pattern", "title", "anchor_text",
-            "parent_url", "canonical_url", "http_status", "content_type", "outlinks_count",
-            "lastmod", "sources", "extra_json", "is_crawled", "error_msg",
-            "first_seen_at", "crawled_at",
-        ]
-        return [dict(zip(keys, r)) for r in rows]
+    iter_all_rows = iter_rows
+
+    def fetch_all_rows(self, host_filter: str | None = None) -> list[dict[str, Any]]:
+        """Read all stored URLs for callers that require a materialized collection."""
+        return list(self.iter_rows(host_filter))
 
     def list_hosts(self) -> list[str]:
         with self._lock:

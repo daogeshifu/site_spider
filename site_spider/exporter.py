@@ -6,7 +6,7 @@ import csv
 import datetime as dt
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,6 +18,157 @@ from .storage import SiteUrlStore
 ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _PURE_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
+
+# Append to existing columns so saved Excel formulas and CSV consumers keep working.
+_EVIDENCE_COLUMNS = (
+    ("queue_status", "队列状态", 18),
+    ("skip_reason", "未请求或跳过原因", 36),
+    ("content_type", "响应类型", 24),
+    ("is_pagination", "是否分页", 12),
+    ("original_status", "原始HTTP状态", 16),
+    ("final_url", "最终访问URL", 52),
+    ("redirect_chain", "重定向链", 60),
+    ("js_status", "JS渲染状态", 16),
+    ("js_error", "JS异常原因", 42),
+    ("rendered_title", "渲染后标题", 36),
+    ("rendered_canonical", "渲染后Canonical", 42),
+    ("rendered_h1", "渲染后H1", 36),
+    ("rendered_body_length", "渲染后正文字数", 18),
+    ("content_hash", "正文指纹", 68),
+    ("same_content_urls", "同指纹URL数", 17),
+    ("seo_source", "SEO字段来源", 18),
+    ("h1", "原始H1", 38),
+    ("description", "Meta Description", 58),
+    ("meta_robots", "Meta Robots", 26),
+    ("hreflang", "Hreflang", 64),
+    ("schema_types", "Schema 类型", 32),
+)
+_QUEUE_LABELS = {
+    "unqueued": "未入队", "pending": "待处理", "in_progress": "处理中",
+    "done": "处理结束", "failed": "失败", "skipped": "robots 限制",
+    "skipped_pattern_limit": "模板抽样跳过", "skipped_depth": "超出深度",
+    "skipped_mode": "模式限制", "unknown": "无队列记录",
+}
+_SKIP_LABELS = {
+    "robots": "robots 限制", "pattern_limit": "达到每模板抽样上限",
+    "depth_limit": "超过抓取深度", "mode": "当前模式不抓取此页",
+    "out_of_scope": "不在抓取范围内",
+}
+_JS_LABELS = {
+    "passed": "成功", "failed": "失败", "skipped": "未能渲染", "warning": "不完整",
+    "off": "已关闭", "no_script": "未检测到脚本", "not_needed": "无需渲染",
+}
+_FINISH_LABELS = {
+    "exhausted": "当前队列已处理完", "page_limit": "达到页面访问上限",
+    "stopped": "用户停止", "structure_only": "仅抓主结构", "sitemap_only": "地图及主结构入口",
+    "adapter_limit": "达到接口发现上限", "sitemap_limit": "达到站点地图上限",
+    "completed": "本轮结束", "paused": "暂停时导出", "after_structure": "主结构阶段快照",
+    "manual": "手动导出", "manual_regenerate": "手动重建报告",
+    "regenerate_from_cache": "历史缓存快照", "legacy_snapshot": "旧版缓存快照",
+    "partial": "部分完成", "export_error": "导出失败",
+}
+
+
+def _queue_status(row: dict[str, Any]) -> str:
+    return row.get("queue_status") or ("unknown" if _requested(row) else "unqueued")
+
+
+def _requested(row: dict[str, Any]) -> bool:
+    # Early adapters reported a successful crawl without ever attempting HTTP.
+    return bool(row["http_status"] or row.get("crawled_at") or row["is_crawled"] == -1)
+
+
+def _html_success(row: dict[str, Any]) -> bool:
+    return row["is_crawled"] == 1 and bool(row["http_status"]) and "html" in (row.get("content_type") or "").lower()
+
+
+def _fingerprint(row: dict[str, Any]) -> str:
+    if _html_success(row):
+        return row.get("content_hash") or ""
+    return ""
+
+
+def _seo_evidence(row: dict[str, Any], display: bool) -> dict[str, str]:
+    """Read SEO hints only from successful HTML, allowing legacy adapter-only payloads."""
+    extra = row.get("extra_json")
+    if not extra or not _html_success(row):
+        return {}
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except (ValueError, RecursionError):
+            return {}
+    seo = extra.get("seo") if isinstance(extra, dict) else None
+    if not isinstance(seo, dict):
+        return {}
+    alternates = seo.get("hreflang")
+    alternates = [v for v in alternates if isinstance(v, dict)] if isinstance(alternates, list) else []
+    types = seo.get("schema_types")
+    types = [t for t in types if isinstance(t, str)] if isinstance(types, list) else []
+    return {
+        "seo_source": "原始 HTML" if display else "raw_html",
+        "h1": str(seo.get("h1") or ""),
+        "description": str(seo.get("description") or ""),
+        "meta_robots": str(seo.get("meta_robots") or ""),
+        "hreflang": (
+            " | ".join(f"{v.get('lang', '')} → {v.get('href', '')}" for v in alternates)
+            if display else json.dumps(alternates, ensure_ascii=False)
+        ),
+        "schema_types": " | ".join(types) if display else json.dumps(types, ensure_ascii=False),
+    }
+
+
+def _evidence(row: dict[str, Any], hashes: Counter[str], *, display: bool) -> dict[str, Any]:
+    """Keep machine-readable names in urls.csv and translated labels in both human reports."""
+    values = {key: row.get(key, "") for key, _, _ in _EVIDENCE_COLUMNS}
+    values.update(_seo_evidence(row, display))
+    status = _queue_status(row)
+    values["queue_status"] = status
+    if not values["skip_reason"] and not _requested(row):
+        values["skip_reason"] = {
+            "unqueued": "仅发现，未入队", "pending": "排队等待处理", "skipped": "robots 限制",
+            "skipped_depth": "超过抓取深度", "skipped_mode": "当前模式不抓取此页",
+            "skipped_pattern_limit": "达到每模板抽样上限",
+        }.get(status, "")
+    values["same_content_urls"] = hashes[_fingerprint(row)] or ""
+    if isinstance(values["redirect_chain"], list):
+        values["redirect_chain"] = json.dumps(values["redirect_chain"], ensure_ascii=False)
+    if display:
+        values["queue_status"] = "范围限制" if values["skip_reason"] == "out_of_scope" else _QUEUE_LABELS.get(status, status)
+        values["skip_reason"] = _SKIP_LABELS.get(values["skip_reason"], values["skip_reason"])
+        values["original_status"] = values["original_status"] or ""
+        values["js_status"] = _JS_LABELS.get(values["js_status"], values["js_status"])
+        if not values["js_status"] and _html_success(row):
+            values["js_status"] = "未记录"
+        if row.get("js_status") not in ("passed", "warning") and not values["rendered_body_length"]:
+            values["rendered_body_length"] = ""
+        if values["is_pagination"] in (0, 1):
+            values["is_pagination"] = "是" if values["is_pagination"] else "否"
+        if values["redirect_chain"] == "[]":
+            values["redirect_chain"] = ""
+        return {label: values[key] for key, label, _ in _EVIDENCE_COLUMNS}
+    return values
+
+
+def _coverage_lines(metrics: dict[str, Any], meta: dict[str, Any]) -> list[str]:
+    notes = [metrics["finish_reason_label"]]
+    if meta.get("requested_this_run") is not None:
+        budget = f" / {meta['max_pages']:,}" if meta.get("max_pages") else ""
+        notes.append(f"本轮请求 {meta['requested_this_run']:,}{budget} 页")
+    if meta.get("remaining_sitemaps"):
+        notes.append(f"待查地图 {meta['remaining_sitemaps']:,} 份")
+    if meta.get("adapter_limit_reached") and meta.get("finish_reason") != "adapter_limit":
+        notes.append("接口发现已达上限")
+    if metrics["js_unrecorded_html"]:
+        notes.append(f"{metrics['js_unrecorded_html']:,} 页 HTML 未记录 JS 状态")
+    return [
+        f"导出说明  {'    ·    '.join(notes)}    ·    按去重 URL 统计，含历史缓存。已请求包括网络失败。",
+        f"调度情况  未入队（含深度和模式限制） {metrics['unqueued_urls']:,}    ·    "
+        f"模板抽样跳过 {metrics['skipped_by_pattern_limit']:,}    ·    robots 限制 {metrics['skipped_robots']:,}"
+        f"    ·    待处理 {metrics['by_queue_status'].get('pending', 0):,}",
+        f"独立指标  重定向 {metrics['redirect_urls']:,}    ·    JS 未完整渲染 {metrics['js_incomplete_pages']:,}"
+        f"    ·    正文指纹相同 {metrics['duplicate_content_groups']:,} 组，涉及 {metrics['duplicate_content_urls']:,} 个 URL。各项可能重叠。",
+    ]
 
 
 def _safe_spreadsheet_str(text: str) -> str:
@@ -114,11 +265,15 @@ def _file_info(path: Path) -> dict[str, Any]:
     }
 
 
-def _build_hierarchy_rollups(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_hierarchy_rollups(rows: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, Any]:
     by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_source: dict[str, int] = defaultdict(int)
     by_host: dict[str, int] = defaultdict(int)
     by_status: dict[str, int] = defaultdict(int)
+    by_queue: Counter[str] = Counter()
+    by_js: Counter[str] = Counter()
+    hashes: Counter[str] = Counter()
+    unqueued = requested = responded = success = failed = html = redirects = js_unknown = 0
     by_depth: dict[int, dict[str, int]] = defaultdict(lambda: {"total": 0, "struct": 0, "detail": 0})
 
     l1_map: dict[str, dict[str, Any]] = {}
@@ -129,7 +284,28 @@ def _build_hierarchy_rollups(rows: list[dict[str, Any]]) -> dict[str, Any]:
         pt = r["page_type"] or "other"
         by_type[pt].append(r)
         by_host[r["host"] or "unknown"] += 1
-        st_key = str(r["http_status"]) if r["http_status"] else "未抓取(仅发现)"
+        status = r["http_status"] or 0
+        attempted = _requested(r)
+        requested += int(attempted)
+        responded += int(bool(status))
+        success += int(r["is_crawled"] == 1 and bool(status))
+        failed += int(r["is_crawled"] == -1)
+        if _html_success(r):
+            html += 1
+            js_unknown += int(not r.get("js_status"))
+        queue = _queue_status(r)
+        by_queue[queue] += 1
+        unqueued += int(not attempted and queue in ("unqueued", "skipped_depth", "skipped_mode"))
+        by_js[r.get("js_status") or "unrecorded"] += 1
+        if digest := _fingerprint(r):
+            hashes[digest] += 1
+        if (
+            r.get("original_status") in (301, 302, 303, 307, 308)
+            or (r.get("redirect_chain") and r["redirect_chain"] != "[]")
+            or (r.get("final_url") and r["final_url"] != r["url"])
+        ):
+            redirects += 1
+        st_key = str(status) if status else ("已请求但无响应" if attempted else "未抓取(仅发现)")
         by_status[st_key] += 1
         for src in (r["sources"] or "").split(","):
             if src.strip():
@@ -213,7 +389,31 @@ def _build_hierarchy_rollups(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 if r["url_pattern"]:
                     n3["patterns"].add(r["url_pattern"])
 
+    reason = meta.get("finish_reason") or meta.get("export_reason") or "未记录结束原因"
+    metrics = {
+        "finish_reason_label": _FINISH_LABELS.get(reason, reason),
+        "requested_urls": requested,
+        "coverage_pct": round(_ratio(requested, len(rows)) * 100, 2),
+        "response_urls": responded,
+        "unrequested_urls": len(rows) - requested,
+        "crawled_pages": success,
+        "failed_pages": failed,
+        "html_pages": html,
+        "unqueued_urls": unqueued,
+        "skipped_by_pattern_limit": by_queue["skipped_pattern_limit"],
+        "skipped_robots": by_queue["skipped"],
+        "js_incomplete_pages": sum(by_js[k] for k in ("failed", "warning", "skipped")),
+        "js_unrecorded_html": js_unknown,
+        "redirect_urls": redirects,
+        "duplicate_content_groups": sum(1 for n in hashes.values() if n > 1),
+        "duplicate_content_urls": sum(n for n in hashes.values() if n > 1),
+        "by_queue_status": dict(by_queue),
+        "by_js_status": dict(by_js),
+    }
     return {
+        "metrics": metrics,
+        "coverage_lines": _coverage_lines(metrics, meta),
+        "hashes": hashes,
         "by_type": by_type,
         "by_source": dict(sorted(by_source.items(), key=lambda kv: -kv[1])),
         "by_host": dict(sorted(by_host.items(), key=lambda kv: -kv[1])),
@@ -260,6 +460,7 @@ def _write_summary_csv(
         "深度",
         "标题/说明",
         "来源",
+        *(label for _, label, _ in _EVIDENCE_COLUMNS),
     ]
 
     with out_csv.open("w", encoding="utf-8-sig", newline="") as f:
@@ -288,10 +489,21 @@ def _write_summary_csv(
                 "URL": entry_url,
                 "HTTP状态": "",
                 "深度": "",
-                "标题/说明": "站点去重 URL 全量统计概览（主结构 + 详细 URL + Sitemap）",
+                "标题/说明": "已发现的去重 URL 清单，多个来源可能指向同一地址。",
                 "来源": "+".join(rollups["by_source"].keys()),
             }
         )
+
+        metrics = rollups["metrics"]
+        for note in rollups["coverage_lines"]:
+            emit({"区块": "汇总-抓取情况", "域名": site_label, "标题/说明": note})
+        for key, label in (
+            ("requested_urls", "已请求"), ("response_urls", "收到 HTTP 响应"),
+            ("crawled_pages", "成功抓取"), ("html_pages", "成功 HTML"),
+            ("failed_pages", "抓取失败"), ("unrequested_urls", "未请求"),
+        ):
+            emit({"区块": "汇总-抓取情况", "域名": site_label, "层级": label,
+                  "栏目下URL总数": metrics[key], "占比": _fmt_pct(metrics[key], total)})
 
         for pt, items in sorted(by_type.items(), key=lambda kv: -len(kv[1])):
             zh_name, desc = PAGE_TYPE_LABELS.get(pt, (pt, "网页 URL"))
@@ -420,6 +632,7 @@ def _write_summary_csv(
                     "深度": r["depth"],
                     "标题/说明": r["title"] or r["anchor_text"],
                     "来源": r["sources"],
+                    **_evidence(r, rollups["hashes"], display=True),
                 }
             )
 
@@ -444,6 +657,7 @@ def _write_summary_xlsx(
         from openpyxl.chart import BarChart, DoughnutChart, Reference
         from openpyxl.chart.label import DataLabelList
         from openpyxl.chart.series import DataPoint
+        from openpyxl.comments import Comment
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
     except ImportError:
@@ -480,6 +694,7 @@ def _write_summary_xlsx(
     fill_detail = PatternFill("solid", fgColor="CCFBF1")
     fill_ok = PatternFill("solid", fgColor="DCFCE7")
     fill_err = PatternFill("solid", fgColor="FEE2E2")
+    fill_warning = PatternFill("solid", fgColor="FEF3C7")
 
     thin_hair = Side(style="thin", color="CBD5E1")
     accent_top = Side(style="medium", color="2563EB")
@@ -500,8 +715,7 @@ def _write_summary_xlsx(
     total = len(rows)
     total_struct = sum(1 for r in rows if r["phase"] == "structure")
     total_detail = total - total_struct
-    crawled_ok = sum(1 for r in rows if r["is_crawled"] == 1)
-    failed_cnt = sum(1 for r in rows if r["is_crawled"] == -1)
+    metrics = rollups["metrics"]
 
     by_type = rollups["by_type"]
     by_depth = rollups["by_depth"]
@@ -533,13 +747,13 @@ def _write_summary_xlsx(
     ws_dash["A1"].alignment = align_left
     ws_dash.row_dimensions[1].height = 34
 
-    cache_mode = meta.get("cache_mode", "supplement")
-    cache_zh = "清除缓存重新抓取" if cache_mode == "clear" else "基于缓存补充抓取"
+    cache_mode = meta.get("cache_mode")
+    cache_zh = {"clear": "清空重抓", "supplement": "续抓", "new": "新建任务"}.get(cache_mode, "历史快照")
     newly_added = meta.get("newly_added_urls")
     cached_before = meta.get("cached_before_urls")
     cache_note = (
         f"{cache_zh}（原缓存 {cached_before:,} / 新增 +{newly_added:,}）"
-        if cache_mode == "supplement" and cached_before
+        if cache_mode == "supplement" and cached_before and newly_added is not None
         else cache_zh
     )
     scope_desc = meta.get("scope_description") or meta.get("scope") or "全站"
@@ -547,12 +761,12 @@ def _write_summary_xlsx(
 
     ws_dash.merge_cells("A2:M2")
     ws_dash["A2"] = _clean_excel_val(
-        f"  入口 URL: {entry_url}   |   范围: {scope_desc}   |   策略: {cache_note}   |   生成时间: {exported_local}"
+        f"  入口 {entry_url}    ·    范围 {scope_desc}    ·    {cache_note}    ·    生成于 {exported_local}"
     )
     ws_dash["A2"].font = font_sub
     ws_dash["A2"].fill = fill_sub
-    ws_dash["A2"].alignment = align_left
-    ws_dash.row_dimensions[2].height = 22
+    ws_dash["A2"].alignment = align_left_wrap
+    ws_dash.row_dimensions[2].height = 34
     ws_dash.row_dimensions[3].height = 10
 
     # 5 KPI Cards (Rows 4-6)
@@ -599,38 +813,38 @@ def _write_summary_xlsx(
     ws_dash.row_dimensions[4].height = 20
     ws_dash.row_dimensions[5].height = 30
     ws_dash.row_dimensions[6].height = 18
-    ws_dash.row_dimensions[7].height = 12
-
-    host_cnt = len(rollups["by_host"])
-    elapsed = meta.get("elapsed_seconds")
-    elapsed_txt = f"耗时 {elapsed}s" if elapsed is not None else "快照汇总"
-
     draw_kpi_card(
-        1, 2, "总去重 URL 数", total,
-        f"涉及 {host_cnt} 个域名" + (f" · 本次+{newly_added:,}" if newly_added else ""),
+        1, 2, "已发现 URL", total,
+        f"主结构 {total_struct:,} · 详细页 {total_detail:,}",
         accent_top,
     )
     draw_kpi_card(
-        3, 5, "主结构 URL", total_struct,
-        f"占比 {_fmt_pct(total_struct, total)} · 导航/栏目入口",
+        3, 5, "已请求 URL", metrics["requested_urls"],
+        f"覆盖 {metrics['coverage_pct']:.2f}% · 响应 {metrics['response_urls']:,}",
         accent_indigo,
     )
     draw_kpi_card(
-        7, 8, "详细内容 URL", total_detail,
-        f"占比 {_fmt_pct(total_detail, total)}",
+        7, 8, "成功抓取", metrics["crawled_pages"],
+        f"另有 {metrics['failed_pages']:,} 条失败",
         accent_teal,
     )
     draw_kpi_card(
-        9, 11, "栏目层级 (L1 / L2 / L3)", f"{len(l1_list)} / {len(l2_list)} / {len(l3_list)}",
-        "一级 / 二级 / 三级栏目数",
-        accent_amber,
-        num_fmt=None,
-    )
-    draw_kpi_card(
-        12, 13, "已成功抓取", crawled_ok,
-        f"失败 {failed_cnt} · {elapsed_txt}",
+        9, 11, "成功 HTML", metrics["html_pages"],
+        f"占已发现 URL 的 {_fmt_pct(metrics['html_pages'], total)}",
         accent_emerald,
     )
+    draw_kpi_card(
+        12, 13, "未请求 URL", metrics["unrequested_urls"],
+        f"其中未入队 {metrics['unqueued_urls']:,}",
+        accent_amber,
+    )
+    for i, note in enumerate(rollups["coverage_lines"], start=7):
+        ws_dash.merge_cells(f"A{i}:M{i}")
+        note_cell = ws_dash.cell(row=i, column=1, value=_clean_excel_val(f"  {note}"))
+        note_cell.font = font_sec if i == 7 else font_body
+        note_cell.fill = fill_sec if i == 7 else fill_zebra
+        note_cell.alignment = align_left_wrap
+        ws_dash.row_dimensions[i].height = 26
 
     def write_dash_table(
         start_row: int,
@@ -701,7 +915,7 @@ def _write_summary_xlsx(
         return data_start, data_end
 
     # ---------------- Block A: 页面类型分布 + DoughnutChart ----------------
-    block_a_row = 8
+    block_a_row = 11
     type_table_rows: list[list[Any]] = []
     for pt, items in sorted(by_type.items(), key=lambda kv: -len(kv[1])):
         zh_name, _ = PAGE_TYPE_LABELS.get(pt, (pt, ""))
@@ -745,7 +959,7 @@ def _write_summary_xlsx(
         ws_dash.add_chart(pie, f"G{block_a_row}")
 
     # ---------------- Block B: Top 10 一级栏目 + Horizontal Stacked BarChart ----------------
-    block_b_row = max(a_end + 4, 24)
+    block_b_row = max(a_end + 4, block_a_row + 16)
     top_l1 = l1_list[:10]
     l1_dash_rows = [
         [c["l1"], c["total"], c["struct_count"], c["detail_count"], _ratio(c["total"], total)]
@@ -998,8 +1212,18 @@ def _write_summary_xlsx(
         "序号", "域名", "一级栏目", "二级栏目", "三级栏目",
         "阶段", "页面类型", "深度", "HTTP状态",
         "URL结构模板", "URL", "Canonical", "页面标题", "发现来源", "父级URL", "错误信息",
+        *(label for _, label, _ in _EVIDENCE_COLUMNS),
     ]
     ws_det.append(det_headers)
+    column = {label: i for i, label in enumerate(det_headers, 1)}
+    for label, explanation in {
+        "HTTP状态": "最后一次收到的 HTTP 状态。跳转被策略阻止时，保留跳转响应状态。",
+        "原始HTTP状态": "首次响应状态。旧记录缺失时留空。",
+        "队列状态": "调度进度与 HTTP 结果分别记录。处理结束的请求也可能返回 404。",
+        "同指纹URL数": "成功 HTML 中相同正文指纹的 URL 数，含当前地址。请结合跳转链和 Canonical 复核。",
+        "SEO字段来源": "本列之后的 SEO 字段由原始 HTML 提取。来源为空表示缺少提取记录。浏览器结果请查看渲染后各列。",
+    }.items():
+        ws_det.cell(row=1, column=column[label]).comment = Comment(explanation, "Site Spider")
     for col_i in range(1, len(det_headers) + 1):
         c = ws_det.cell(row=1, column=col_i)
         c.font = font_hdr
@@ -1014,26 +1238,15 @@ def _write_summary_xlsx(
     for idx_d, r in enumerate(rows, start=1):
         phase_zh = "主结构" if r["phase"] == "structure" else "详细页"
         status_val: Any = int(r["http_status"]) if r["http_status"] else ""
-        ws_det.append(
-            [
-                idx_d,
-                _clean_excel_val(r["host"]),
-                _clean_excel_val(r["l1"]),
-                _clean_excel_val(r["l2"]),
-                _clean_excel_val(r["l3"]),
-                phase_zh,
-                _clean_excel_val(r["page_type"]),
-                int(r["depth"]),
-                status_val,
-                _clean_excel_val(r["url_pattern"]),
-                _clean_excel_val(r["url"]),
-                _clean_excel_val(r.get("canonical_url") or ""),
-                _clean_excel_val(r["title"] or r["anchor_text"]),
-                _clean_excel_val(r["sources"]),
-                _clean_excel_val(r["parent_url"]),
-                _clean_excel_val(r.get("error_msg") or ""),
-            ]
-        )
+        # Sparse evidence columns avoid instantiating many blank cells in large inventories.
+        detail = [
+            idx_d, r["host"], r["l1"], r["l2"], r["l3"], phase_zh, r["page_type"],
+            int(r["depth"]), status_val, r["url_pattern"], r["url"], r.get("canonical_url"),
+            r["title"] or r["anchor_text"], r["sources"], r["parent_url"], r.get("error_msg"),
+            *_evidence(r, rollups["hashes"], display=True).values(),
+        ]
+        sparse = {i: _clean_excel_val(val) for i, val in enumerate(detail, 1) if val is not None and val != ""}
+        ws_det.append(sparse)
 
         excel_row = idx_d + 1
         if enable_row_styles:
@@ -1062,12 +1275,18 @@ def _write_summary_xlsx(
             # HTTP status pill styling
             c_st = ws_det.cell(row=excel_row, column=9)
             if isinstance(status_val, int):
-                if 200 <= status_val < 400:
+                if 200 <= status_val < 300 and r["is_crawled"] == 1:
                     c_st.fill = fill_ok
                     c_st.font = font_ok_pill
-                elif status_val >= 400:
+                elif status_val >= 400 or r["is_crawled"] == -1:
                     c_st.fill = fill_err
                     c_st.font = font_err_pill
+            if r.get("js_status") in ("failed", "skipped", "warning"):
+                ws_det.cell(row=excel_row, column=column["JS渲染状态"]).fill = fill_warning
+            if r.get("original_status") in (301, 302, 303, 307, 308):
+                ws_det.cell(row=excel_row, column=column["原始HTTP状态"]).fill = fill_warning
+            if rollups["hashes"][_fingerprint(r)] > 1:
+                ws_det.cell(row=excel_row, column=column["同指纹URL数"]).fill = fill_warning
 
             if enable_hyperlinks and r["url"].startswith(("http://", "https://")):
                 c_url = ws_det.cell(row=excel_row, column=11)
@@ -1080,6 +1299,7 @@ def _write_summary_xlsx(
         1: 8, 2: 22, 3: 18, 4: 18, 5: 18, 6: 11, 7: 11,
         8: 8, 9: 11, 10: 42, 11: 56, 12: 42, 13: 36, 14: 22, 15: 40, 16: 32,
     }
+    det_widths.update({i: width for i, (_, _, width) in enumerate(_EVIDENCE_COLUMNS, 17)})
     for col_i, width in det_widths.items():
         ws_det.column_dimensions[get_column_letter(col_i)].width = width
 
@@ -1114,20 +1334,21 @@ def export_dataset_to_dir(
             f_txt.write(r["url"] + "\n")
 
     # 2. urls.csv
+    rollups = _build_hierarchy_rollups(rows, extra_meta or {})
     csv_fields = [
         "url", "host", "path", "phase", "page_type", "l1", "l2", "l3",
         "url_pattern", "depth", "http_status", "title", "anchor_text",
         "parent_url", "canonical_url", "outlinks_count", "lastmod", "sources",
         "is_crawled", "error_msg", "crawled_at",
+        *(key for key, _, _ in _EVIDENCE_COLUMNS),
     ]
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f_csv:
         writer = csv.DictWriter(f_csv, fieldnames=csv_fields, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
-            writer.writerow(_sanitize_csv_row(r))
+            writer.writerow(_sanitize_csv_row({**r, **_evidence(r, rollups["hashes"], display=False)}))
 
     # 3. Rollups & summary.csv
-    rollups = _build_hierarchy_rollups(rows)
     _write_summary_csv(summary_csv_path, site_label, entry_url, rows, rollups)
 
     # 4. <domain_url>_summary.xlsx (optional if openpyxl installed)
@@ -1152,14 +1373,14 @@ def export_dataset_to_dir(
     # 6. summary.json
     total = len(rows)
     struct_count = sum(1 for r in rows if r["phase"] == "structure")
-    crawled_count = sum(1 for r in rows if r["is_crawled"] == 1)
     summary_payload: dict[str, Any] = {
+        **(extra_meta or {}),
+        **rollups["metrics"],
         "site_label": site_label,
         "entry_url": entry_url,
         "exported_at": utc_now_iso(),
         "xlsx_filename": xlsx_name if xlsx_ok else "",
         "total_unique_urls": total,
-        "crawled_pages": crawled_count,
         "structure_urls": struct_count,
         "detail_urls": total - struct_count,
         "l1_count": len(rollups["l1_list"]),
@@ -1189,9 +1410,6 @@ def export_dataset_to_dir(
             "structure_tree": str(tree_json_path) if tree_json_path.exists() else None,
         },
     }
-    if extra_meta:
-        summary_payload.update(extra_meta)
-
     summary_json_path.write_text(
         json.dumps(summary_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1254,13 +1472,18 @@ def export_store(
             host_rows = [r for r in all_rows if r["host"] == host]
             if not host_rows:
                 continue
+            # Cached and newly added counts belong to the whole task, not each host.
+            host_meta = {
+                k: v for k, v in (extra_meta or {}).items()
+                if k not in ("cached_before_urls", "newly_added_urls", "scope_description", "requested_this_run")
+            }
             split = export_dataset_to_dir(
                 rows=host_rows,
                 output_dir=host_dir,
                 site_label=host,
                 entry_url=host_rows[0]["url"],
                 extra_meta={
-                    **(extra_meta or {}),
+                    **host_meta,
                     "scope": "root",
                     "split_from_parent_dir": str(primary_output_dir),
                     "single_domain_host": host,

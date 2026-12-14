@@ -7,6 +7,7 @@ from threading import Lock
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
+from ..http_client import CrawlStoppedError
 from . import network
 
 
@@ -18,7 +19,7 @@ def _parse_robots_document(text: str, robots_url: str = "") -> tuple[dict[str, l
     names: list[str] = []
     has_rules = False
 
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         raw_clean = line.partition("#")[0].strip()
         if not raw_clean or ":" not in raw_clean:
             continue
@@ -137,26 +138,38 @@ class MultiHostRobotsCache:
         self._fetcher = fetcher
         self._lock = Lock()
         self._rules_by_origin: dict[str, RobotsRules | None] = {}
+        self._load_locks: dict[str, Lock] = {}
 
     def load_origin(self, origin: str) -> tuple[RobotsRules | None, list[str]]:
         clean_origin = origin.rstrip("/")
         with self._lock:
-            if clean_origin in self._rules_by_origin:
-                cached = self._rules_by_origin[clean_origin]
-                return cached, list(cached.sitemaps) if cached else []
+            load_lock = self._load_locks.setdefault(clean_origin, Lock())
 
-        robots_url = f"{clean_origin}/robots.txt"
-        rules: RobotsRules | None = None
-        try:
-            status, body_text = self._fetcher(robots_url)
-            if 200 <= status < 300 and body_text:
-                rules = RobotsRules(body_text, robots_url)
-        except Exception:
-            rules = None
+        # Serialize only the first fetch for this origin, not unrelated hosts.
+        with load_lock:
+            with self._lock:
+                if clean_origin in self._rules_by_origin:
+                    cached = self._rules_by_origin[clean_origin]
+                    return cached, list(cached.sitemaps) if cached else []
 
-        with self._lock:
-            self._rules_by_origin[clean_origin] = rules
-        return rules, list(rules.sitemaps) if rules else []
+            robots_url = f"{clean_origin}/robots.txt"
+            rules: RobotsRules | None = None
+            try:
+                status, body_text = self._fetcher(robots_url)
+                if 200 <= status < 300 and status != 206:
+                    rules = RobotsRules(body_text, robots_url)
+                elif not (400 <= status < 500 and status not in (408, 429)):
+                    # Unreachable, throttled or only partially read. Deny this
+                    # check and leave the origin uncached so a later check retries.
+                    return RobotsRules("User-agent: *\nDisallow: /", robots_url), []
+            except CrawlStoppedError:
+                raise
+            except Exception:
+                return RobotsRules("User-agent: *\nDisallow: /", robots_url), []
+
+            with self._lock:
+                self._rules_by_origin[clean_origin] = rules
+            return rules, list(rules.sitemaps) if rules else []
 
     def can_fetch(self, url: str) -> bool:
         parts = urlsplit(url)

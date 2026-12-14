@@ -484,21 +484,37 @@ async def _capture_on_browser(
         if not main_hops:
             return {"status": "failed", "reason": "未记录到主文档响应。", "diagnostics": issues}
         if discovery:
+            reasons = []
             try:
                 collect_limit = max(float(timeout), 15.0) + 4.0
                 links = await asyncio.wait_for(discovery.collect(page, timeout), collect_limit)
             except asyncio.TimeoutError:
-                return {"status": "warning", "reason": "等待动态页面超时", "links": discovery.result_links()}
-            reasons = []
+                reasons.append("等待动态页面超时")
+                links = discovery.result_links()
+            except Error:
+                reasons.append("动态链接扫描中断")
+                links = discovery.result_links()
             if dom_timeout:
                 reasons.append("等待 DOMContentLoaded 超时，已使用当前 DOM")
+            if idle_timeout:
+                reasons.append("等待网络空闲超时")
+            if issues["page_errors"]:
+                reasons.append(f"{len(issues['page_errors'])} 个页面脚本执行异常")
             if budget_hit:
                 reasons.append("部分资源超出读取上限")
             if discovery.failed_resources:
                 reasons.append(f"{len(discovery.failed_resources)} 个脚本或数据请求未成功")
+            reasons.extend(discovery.warnings)
+            result = {
+                "status": "warning" if reasons else "passed",
+                "links": links,
+                "diagnostics": issues,
+            }
+            if discovery.rendered_content is not None:
+                result["rendered_content"] = discovery.rendered_content
             if reasons:
-                return {"status": "warning", "reason": "，".join(reasons), "links": links}
-            return {"status": "passed", "links": links}
+                result["reason"] = "，".join(dict.fromkeys(reasons))
+            return result
 
         html = await page.content()
         screenshot_data_url = ""

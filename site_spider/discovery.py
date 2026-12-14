@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from .http_client import HttpResponse
 from .runtime import network
 from .scope import extract_registrable_domain
+from .simulation.runner import inspect_html
 
 INIT_SCRIPT = Path(__file__).with_suffix(".js")
 
@@ -43,6 +44,12 @@ _STANDARD_TITLE_HEADERS = {
     "x-requested-with",
 }
 _CACHEABLE_RESOURCE_TYPES = {"Script", "Stylesheet"}
+_DISCOVERY_LIMITS = {
+    "scroll": "滚动等待超时，页面尚未稳定",
+    "cards": "已达卡片探测上限",
+    "links": "已达动态链接数量上限",
+    "pagination": "仍有未展开的动态分页",
+}
 
 
 class SkippedResourceError(network.FetchError):
@@ -128,6 +135,8 @@ class PageDiscovery:
         self.links: list[dict] = []
         self.navigation_urls: set[str] = set()
         self.failed_resources: set[str] = set()
+        self.warnings: list[str] = []
+        self.rendered_content: dict | None = None
 
     def allows_page_data(self, address: str) -> bool:
         """Some storefronts load their public category data using same-site JSON POSTs."""
@@ -177,6 +186,8 @@ class PageDiscovery:
                 if remaining <= 2.0 or self.probing:
                     raise
                 await asyncio.sleep(0.1)
+                if self.probing:
+                    raise SkippedResourceError("卡片探测期间不重试资源请求") from None
                 resp = await asyncio.to_thread(network.get, url, req_headers, remaining, limit)
             if self.asset_cache is not None and resource_type in _CACHEABLE_RESOURCE_TYPES:
                 self.asset_cache.put(url, resp)
@@ -198,27 +209,53 @@ class PageDiscovery:
         return await asyncio.to_thread(network.request, url, req_headers, timeout, limit,
                                        method=method, body=body or None)
 
+    def _snapshot(self, data: dict) -> None:
+        if not isinstance(data, dict) or not isinstance(data.get("links"), list):
+            self.warnings.append("动态链接快照不可用")
+            return
+        self.links = data["links"]
+        for limit in _DISCOVERY_LIMITS:
+            if limit in (data.get("limits") or []):
+                self.warnings.append(_DISCOVERY_LIMITS[limit])
+
     async def collect(self, page, timeout: float) -> list[dict]:
         from playwright.async_api import Error, TimeoutError as BrowserTimeout
 
-        # Keep collected anchors even if an old-style navigation replaces the document.
+        # Save the initial scan even if the subsequent scroll never returns.
         wait_ms = max(300, min(9000, int(timeout * 650)))
-        self.links = await page.evaluate("ms => window.__siteSpiderDiscovery.collect(ms)", wait_ms)
+        try:
+            self._snapshot(await page.evaluate("() => window.__siteSpiderDiscovery.scan()"))
+            self._snapshot(await page.evaluate("ms => window.__siteSpiderDiscovery.collect(ms)", wait_ms))
+        except Error:
+            self.warnings.append("动态页面滚动扫描中断")
         # Scrolling can start one more batch of script or catalogue requests.
         try:
             await page.wait_for_load_state("networkidle", timeout=min(1500, max(400, int(timeout * 100))))
         except BrowserTimeout:
-            pass
-        try:
-            self.links = await page.evaluate("() => window.__siteSpiderDiscovery.scan()")
+            self.warnings.append("滚动后等待网络空闲超时")
         except Error:
-            pass
+            self.warnings.append("滚动后页面加载中断")
+        try:
+            self._snapshot(await page.evaluate("() => window.__siteSpiderDiscovery.scan()"))
+        except Error:
+            self.warnings.append("滚动后链接扫描中断")
+        # Capture title, canonical and text BEFORE any simulated navigation
+        # mutates the DOM. Use the same parser as the single-page simulator.
+        try:
+            html = await page.content()
+            if len(html) <= 8 * 1024 * 1024:
+                self.rendered_content = await asyncio.to_thread(inspect_html, html, page.url)
+            else:
+                self.warnings.append("页面 DOM 超出内容分析上限")
+        except (Error, ValueError, AssertionError):
+            self.warnings.append("未能解析渲染后页面内容")
         self.probing = True
         try:
-            self.links = await page.evaluate("ms => window.__siteSpiderDiscovery.probe(ms)",
-                                             max(300, min(3200, int(timeout * 200))))
+            self._snapshot(await page.evaluate(
+                "ms => window.__siteSpiderDiscovery.probe(ms)", max(300, min(3200, int(timeout * 200)))
+            ))
         except Error:
-            pass
+            self.warnings.append("卡片或分页探测中断")
         return self.result_links()
 
     def result_links(self) -> list[dict]:

@@ -15,6 +15,14 @@ class BaseSiteAdapter(ABC):
 
     name: str = ""
     display_name: str = ""
+    limit_reached: bool = False
+    incomplete: bool = False
+    # The crawler supplies the same ingestion and access checks used by the generic engine.
+    ingest: Callable[[list[dict[str, Any]]], int] | None = None
+    can_fetch: Callable[[str], bool] | None = None
+
+    def publish(self, store: SiteUrlStore, rows: list[dict[str, Any]]) -> int:
+        return self.ingest(rows) if self.ingest else store.upsert_urls(rows)
 
     @classmethod
     @abstractmethod

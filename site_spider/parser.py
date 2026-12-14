@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -24,6 +25,20 @@ NAV_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 WHITESPACE_RE = re.compile(r"\s+")
+BODY_SKIP_TAGS = NAV_TAGS | FOOTER_TAGS | {
+    "head", "title", "script", "style", "template", "noscript", "svg", "canvas",
+}
+BODY_CHROME_RE = re.compile(r"(?:^|[\s_-])(?:nav|navbar|navigation|menu|breadcrumb|footer)(?:$|[\s_-])", re.I)
+HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.I)
+MIN_HASH_TEXT_LENGTH = 80
+MAX_SCHEMA_CHARS = 256 * 1024
+MAX_SCHEMA_TYPES = 64
+MAX_HREFLANG = 256
+MAX_ROBOTS_DIRECTIVES = 32
+LIST_SCHEMA_TYPES = {"itemlist", "collectionpage", "searchresultspage"}
+DETAIL_SCHEMA_TYPES = {
+    "product", "productgroup", "article", "newsarticle", "blogposting", "techarticle", "discussionforumposting",
+}
 SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 COMPONENT_LINK_FIELDS = {
     "linkurl", "jumpurl", "jumplink", "jumpapplink", "weblink", "applink",
@@ -39,6 +54,10 @@ DIRECT_LINK_DATA_ATTRS = {
 }
 EMBEDDED_ANCHOR_RE = re.compile(r"""<a\b[^>]*?\bhref\s*=\s*["']([^"'<>]+)["']""", re.IGNORECASE)
 _ASSET_PATH_MARKERS = ("/dam/", "/content/dam/", "/assets/", "/static/", "/images/", "/img/")
+BARE_DOMAIN_RE = re.compile(r"^(?:[a-z0-9_-]+\.)+[a-z]{2,63}(?::\d+)?(?:[/?#]|$)", re.I)
+COMPONENT_PLACEHOLDER_RE = re.compile(
+    r"[\s{}<>]|%7[bd]|(?:^|[=/])(?:undefined|null)(?=[/?&#]|$)", re.I
+)
 
 
 @dataclass
@@ -61,6 +80,11 @@ class ParsedPage:
     has_javascript: bool = False
     script_count: int = 0
     has_spa_shell: bool = False
+    content_hash: str = ""
+    page_type_hint: str = ""
+    meta_robots: str = ""
+    hreflang: list[dict[str, str]] = field(default_factory=list)
+    schema_types: list[str] = field(default_factory=list)
 
     @property
     def best_title(self) -> str:
@@ -73,6 +97,56 @@ def _is_generic_nav_url(value: str) -> bool:
     if not (low.startswith("http://") or low.startswith("https://") or low.startswith("/")):
         return False
     return not any(marker in low for marker in _ASSET_PATH_MARKERS)
+
+
+def _is_component_url(value: str) -> bool:
+    """Filter CMS action names and unexpanded fields, preserving genuine anchors separately."""
+    if len(value) > 8192 or not any(marker in value for marker in ("/", ".", "?")):
+        return False
+    if COMPONENT_PLACEHOLDER_RE.search(value) or value.startswith(("#", "[")):
+        return False
+    # A bare host would otherwise be joined to the current path as a subfolder.
+    # Keep plain relative file names such as "index.html" and "item.php?id=3".
+    if BARE_DOMAIN_RE.match(value) and not re.match(r"^[^/?#]+\.(?:s?html?|php|aspx?|jsp)(?:[?#]|$)", value, re.I):
+        return False
+    return not re.match(r"^(?!https?://)[a-z][a-z0-9+.-]*:", value, re.I)
+
+
+def _schema_page_type(raw: str, types: dict[str, str]) -> str:
+    """Collect JSON-LD types, using only page-level entities to classify the document."""
+    if len(raw) > MAX_SCHEMA_CHARS:
+        return ""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ""
+    nodes = [(data, True)]
+    hint = ""
+    while nodes:
+        node, page_level = nodes.pop()
+        if isinstance(node, list):
+            nodes.extend((item, page_level) for item in reversed(node) if isinstance(item, (dict, list)))
+            continue
+        if not isinstance(node, dict):
+            continue
+        kinds = node.get("@type")
+        for item in (kinds if isinstance(kinds, list) else [kinds]):
+            if not isinstance(item, str):
+                continue
+            name = item.strip().rstrip("/").rsplit("/", 1)[-1].removeprefix("schema:")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9:_-]{0,79}", name):
+                continue
+            kind = name.lower()
+            if len(types) < MAX_SCHEMA_TYPES:
+                types.setdefault(kind, name)
+            if page_level and kind in LIST_SCHEMA_TYPES:
+                hint = "list"
+            elif page_level and kind in DETAIL_SCHEMA_TYPES and not hint:
+                hint = "detail"
+        for key, child in reversed(node.items()):
+            if key not in ("@context", "@type") and isinstance(child, (dict, list)):
+                nodes.append((child, page_level and key in ("@graph", "mainEntity")))
+    return hint
 
 
 def _component_links(tag: str, attrs: dict[str, str]) -> Iterator[tuple[str, str]]:
@@ -138,30 +212,40 @@ class _StructureHTMLParser(HTMLParser):
         self.has_javascript = False
         self.script_count = 0
         self.has_spa_shell = False
+        self.page_type_hint = ""
+        self.schema_types: dict[str, str] = {}
+        self.robots_directives: dict[str, str] = {}
+        self.alternates: dict[tuple[str, str], str] = {}
+        self._in_schema = False
+        self._body_hash = hashlib.sha256()
+        self._body_length = 0
+        self._body_skip_depth = 0
 
         self._in_title = False
         self._in_h1 = False
         self._h1_captured = False
         self._nav_depth = 0
         self._footer_depth = 0
-        self._stack: list[tuple[str, bool, bool]] = []  # (tag, is_nav, is_footer)
+        self._stack: list[tuple[str, bool, bool, bool]] = []  # (tag, is_nav, is_footer, skip_body)
 
         self._current_a_href: str | None = None
         self._current_a_nav = False
         self._current_a_footer = False
+        self._current_a_source = ""
         self._current_a_text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs if k}
 
+        for attr in ("data-next-url", "data-prev-url"):
+            value = attr_map.get(attr, "").strip()
+            if value and _is_component_url(value):
+                self.links.append(ExtractedLink(value, source="pagination"))
         if self.discover_components:
             for href, label in _component_links(t, attr_map):
                 href = href.strip()
-                # A bare CMS action name (e.g. OfferSubscribe) needs browser evidence.
-                if len(href) > 8192 or not any(marker in href for marker in ("/", ".", "?")):
-                    continue
-                if not re.search(r"[\s{}<>]", href):
+                if _is_component_url(href):
                     self.component_links.append(ExtractedLink(
                         href, label[:160], in_nav=self._nav_depth > 0, in_footer=self._footer_depth > 0,
                         source="component_link",
@@ -169,6 +253,7 @@ class _StructureHTMLParser(HTMLParser):
 
         if t == "script":
             kind = attr_map.get("type", "").lower().split(";")[0].strip()
+            self._in_schema = kind == "application/ld+json"
             if not kind or kind == "module" or "javascript" in kind or "ecmascript" in kind:
                 self.has_javascript = True
                 self.script_count += 1
@@ -184,13 +269,28 @@ class _StructureHTMLParser(HTMLParser):
             if href:
                 self.base_href = href
         elif t == "link":
-            rel = attr_map.get("rel", "").lower()
-            if "canonical" in rel.split() and not self.canonical_url:
-                self.canonical_url = attr_map.get("href", "").strip()
+            rel = attr_map.get("rel", "").lower().split()
+            href = attr_map.get("href", "").strip()
+            if "canonical" in rel and not self.canonical_url:
+                self.canonical_url = href
+            lang = attr_map.get("hreflang", "").strip()
+            if ("alternate" in rel and 0 < len(lang) <= 64 and 0 < len(href) <= 2048
+                    and len(self.alternates) < MAX_HREFLANG):
+                self.alternates.setdefault((lang.lower(), href), lang)
+            if href and ("next" in rel or "prev" in rel):
+                self.links.append(ExtractedLink(href, source="pagination"))
         elif t == "meta":
-            name = attr_map.get("name", "").lower()
+            name = attr_map.get("name", "").strip().lower()
             if name == "description" and not self.description:
                 self.description = attr_map.get("content", "").strip()
+            elif name == "robots":
+                content = attr_map.get("content", "")[:4096]
+                for value in re.split(r",(?=\s*[a-zA-Z])", content):
+                    if len(self.robots_directives) >= MAX_ROBOTS_DIRECTIVES:
+                        break
+                    directive = " ".join(value.split())
+                    if 0 < len(directive) <= 256:
+                        self.robots_directives.setdefault(directive.lower(), directive)
         elif t == "title":
             self._in_title = True
         elif t == "h1" and not self._h1_captured:
@@ -199,6 +299,8 @@ class _StructureHTMLParser(HTMLParser):
             href = attr_map.get("href", "").strip()
             if href:
                 self._current_a_href = href
+                rel = attr_map.get("rel", "").lower().split()
+                self._current_a_source = "pagination" if "next" in rel or "prev" in rel else ""
                 self._current_a_nav = self._nav_depth > 0
                 self._current_a_footer = self._footer_depth > 0
                 self._current_a_text = []
@@ -229,11 +331,23 @@ class _StructureHTMLParser(HTMLParser):
             self._nav_depth += 1
         if is_footer:
             self._footer_depth += 1
-        self._stack.append((t, is_nav, is_footer))
+        skip_body = (
+            t in BODY_SKIP_TAGS
+            or role in {"navigation", "menu", "contentinfo", "banner"}
+            or (bool(cls_id.strip()) and BODY_CHROME_RE.search(cls_id) is not None)
+            or "hidden" in attr_map
+            or attr_map.get("aria-hidden", "").lower() == "true"
+            or bool("style" in attr_map and HIDDEN_STYLE_RE.search(attr_map["style"]))
+        )
+        if skip_body:
+            self._body_skip_depth += 1
+        self._stack.append((t, is_nav, is_footer, skip_body))
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t == "title":
+        if t == "script":
+            self._in_schema = False
+        elif t == "title":
             self._in_title = False
         elif t == "h1" and self._in_h1:
             self._in_h1 = False
@@ -246,6 +360,7 @@ class _StructureHTMLParser(HTMLParser):
                     anchor_text=anchor[:160],
                     in_nav=self._current_a_nav,
                     in_footer=self._current_a_footer,
+                    source=self._current_a_source,
                 )
             )
             self._current_a_href = None
@@ -253,25 +368,57 @@ class _StructureHTMLParser(HTMLParser):
 
         # Pop matching tag (tolerant to malformed/unclosed HTML)
         for idx in range(len(self._stack) - 1, -1, -1):
-            st_tag, is_nav, is_footer = self._stack[idx]
+            st_tag = self._stack[idx][0]
             if st_tag == t:
-                for _, pn, pf in self._stack[idx:]:
+                for _, pn, pf, skipped in self._stack[idx:]:
                     if pn:
                         self._nav_depth = max(0, self._nav_depth - 1)
                     if pf:
                         self._footer_depth = max(0, self._footer_depth - 1)
+                    if skipped:
+                        self._body_skip_depth -= 1
                 del self._stack[idx:]
                 break
 
     def handle_data(self, data: str) -> None:
         if not data:
             return
+        if self._in_schema:
+            hint = _schema_page_type(data, self.schema_types)
+            if hint and self.page_type_hint != "list":
+                self.page_type_hint = hint
+        if self._body_skip_depth == 0:
+            text = " ".join(data.split())
+            if text:
+                if self._body_length:
+                    self._body_hash.update(b" ")
+                self._body_hash.update(text.encode("utf-8", "replace"))
+                self._body_length += len(text)
         if self._in_title:
             self.title_parts.append(data)
         if self._in_h1:
             self.h1_parts.append(data)
         if self._current_a_href is not None:
             self._current_a_text.append(data)
+
+    @property
+    def content_hash(self) -> str:
+        # Empty JS shells and tiny boilerplate snippets don't establish duplicate content.
+        return self._body_hash.hexdigest() if self._body_length >= MIN_HASH_TEXT_LENGTH else ""
+
+    def hreflang(self, base_href: str) -> list[dict[str, str]]:
+        """Resolve once the document's base URL is known, without queuing alternate markets."""
+        result: dict[tuple[str, str], dict[str, str]] = {}
+        for (key, href), lang in self.alternates.items():
+            try:
+                target = urljoin(base_href, href)
+                parts = urlsplit(target)
+                if len(target) > 2048 or parts.scheme not in ("http", "https") or not parts.hostname:
+                    continue
+            except ValueError:
+                continue
+            result.setdefault((key, target), {"lang": lang, "href": target})
+        return list(result.values())
 
 
 def parse_html_page(html: str, page_url: str, *, discover_components: bool = False) -> ParsedPage:
@@ -286,8 +433,14 @@ def parse_html_page(html: str, page_url: str, *, discover_components: bool = Fal
     title = WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()[:300]
     h1 = WHITESPACE_RE.sub(" ", "".join(parser.h1_parts)).strip()[:300]
     desc = WHITESPACE_RE.sub(" ", parser.description).strip()[:500]
-    base_href = urljoin(page_url, parser.base_href) if parser.base_href else page_url
-    canonical = urljoin(base_href, parser.canonical_url) if parser.canonical_url else ""
+    try:
+        base_href = urljoin(page_url, parser.base_href) if parser.base_href else page_url
+    except ValueError:
+        base_href = page_url
+    try:
+        canonical = urljoin(base_href, parser.canonical_url) if parser.canonical_url else ""
+    except ValueError:
+        canonical = ""
 
     return ParsedPage(
         title=title,
@@ -299,6 +452,11 @@ def parse_html_page(html: str, page_url: str, *, discover_components: bool = Fal
         has_javascript=parser.has_javascript,
         script_count=parser.script_count,
         has_spa_shell=parser.has_spa_shell,
+        content_hash=parser.content_hash,
+        page_type_hint=parser.page_type_hint,
+        meta_robots=", ".join(parser.robots_directives.values()),
+        hreflang=parser.hreflang(base_href),
+        schema_types=list(parser.schema_types.values()),
     )
 
 

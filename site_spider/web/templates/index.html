@@ -127,10 +127,15 @@
 
         <details id="advancedSettings" class="advanced">
           <summary>
-            <strong>高级设置</strong><span id="settingsSummary">2,000 页 · 详情 10/模板 · 6 线程</span>
+            <strong>高级设置</strong><span id="settingsSummary">每次 2,000 页 · 详情 10/模板 · 6 线程</span>
             <svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg>
           </summary>
           <div class="advanced-body">
+            <div class="crawl-presets" role="group" aria-label="详情页抽样快捷设置">
+              <button id="btnSample" class="btn btn-secondary btn-sm" type="button" aria-pressed="true">快速盘点 · 每模板 10 页</button>
+              <button id="btnVerify" class="btn btn-secondary btn-sm" type="button" aria-pressed="false">逐页验证 · 不抽样</button>
+            </div>
+            <p class="settings-hint" id="samplingHint">仅对详情页抽样，列表和分页不受抽样限制。逐页验证仍遵守本次访问上限、深度和访问策略。</p>
             <div class="params-grid">
               <div class="field"><label for="crawlMode">抓取模式</label>
                 <select id="crawlMode">
@@ -141,25 +146,29 @@
               </div>
               <div class="field"><label for="structureMaxDepth">主结构深度</label><input id="structureMaxDepth" type="number" min="1" max="6" value="2"></div>
               <div class="field"><label for="maxDepth">最大抓取深度</label><input id="maxDepth" type="number" min="1" max="15" value="5"></div>
-              <div class="field"><label for="maxPages">最大页数 <small>0 为不限</small></label><input id="maxPages" type="number" min="0" step="100" value="2000"></div>
-              <div class="field" id="detailPerPatternField"><label for="detailPerPattern">详情页数量 <small id="detailPerPatternHint">每模板，0 为不限</small></label><input id="detailPerPattern" type="number" min="0" step="1" value="10"></div>
+              <div class="field"><label for="maxPages">本次访问页数上限</label><input id="maxPages" type="number" min="0" step="1" value="2000" aria-describedby="limitHint"></div>
+              <div class="field" id="detailPerPatternField"><label for="detailPerPattern">详情页数量 <small id="detailPerPatternHint">每模板，0 为不限</small></label><input id="detailPerPattern" type="number" min="0" step="1" value="10" aria-describedby="samplingHint"></div>
               <div class="field"><label for="workers">并发线程</label><input id="workers" type="number" min="1" max="32" value="6"></div>
+              <div class="field"><label for="maxSitemaps">Sitemap 文件上限</label><input id="maxSitemaps" type="number" min="0" step="1" value="80" aria-describedby="limitHint"></div>
+              <div class="field"><label for="maxAdapterUrls">接口发现 URL 上限</label><input id="maxAdapterUrls" type="number" min="0" step="1" value="0" aria-describedby="limitHint"></div>
             </div>
+            <p class="settings-hint" id="limitHint">上限填 0 表示不限。页面访问和 Sitemap 文件按本轮计数，接口详情 URL 按任务累计去重计数。</p>
             <div class="switches-row">
               <label><input id="useSitemap" type="checkbox" checked>自动解析 Sitemap</label>
               <label><input id="discoverJsLinks" type="checkbox" checked>发现 JS 异步链接与分类卡片</label>
               <label class="inline-select-label" for="jsRenderMode"><span>JS 渲染策略</span>
                 <select id="jsRenderMode">
-                  <option value="auto">智能（主结构+动态页）</option>
+                  <option value="auto">智能（主结构、列表和动态页）</option>
                   <option value="structure_only">仅主结构页</option>
                   <option value="all">全部含脚本页</option>
                 </select>
               </label>
               <label><input id="ignoreQuery" type="checkbox">忽略 URL 查询参数</label>
-              <label><input id="respectRobots" type="checkbox">遵守 robots.txt</label>
+              <label><input id="respectRobots" type="checkbox" checked>遵守 robots.txt</label>
               <label><input id="enableAdapters" type="checkbox" checked><span id="adapterSwitchText">启用内置站点适配器</span></label>
               <label><input id="splitSubdomains" type="checkbox" checked>按子域名拆分输出目录</label>
             </div>
+            <p class="settings-hint query-warning hidden" id="queryWarning">忽略查询参数会合并带有不同页码或商品编号的地址，可能遗漏页面。</p>
           </div>
         </details>
         <div id="outputFolderPreview" class="output-folder">
@@ -184,9 +193,9 @@
               <span id="phaseLabelText">等待抓取任务</span>
               <span id="phaseContextText"></span>
             </div>
-            <strong id="progressPctText">0%</strong>
+            <div class="progress-value"><span>执行进度</span><strong id="progressPctText">0%</strong></div>
           </div>
-          <div id="progressTrack" class="progress-track" role="progressbar" aria-label="抓取进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="progressTrack" class="progress-track" role="progressbar" aria-label="任务执行进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="progressFill" class="progress-fill"></div>
           </div>
           <ol class="stepper" id="phaseStepper" aria-label="抓取阶段">
@@ -204,12 +213,23 @@
           </div>
         </div>
         <div class="kpi-grid">
-          <div class="kpi kpi-key"><span>已发现 URL</span><strong id="kpiDiscovered">0</strong><small id="kpiSitemapSub">Sitemap 0</small></div>
-          <div class="kpi kpi-key"><span>成功抓取</span><strong id="kpiCrawled">0</strong><small id="kpiFailedSub">失败 0</small></div>
+          <div class="kpi kpi-key">
+            <span>已发现 URL</span><strong id="kpiDiscovered">0</strong>
+            <small id="kpiCoverage" title="累计请求过的 URL 数占已发现 URL 数的比例，包含请求失败的地址" hidden></small>
+            <small id="kpiSitemapSub">Sitemap 0</small>
+          </div>
+          <div class="kpi kpi-key"><span>成功抓取 URL</span><strong id="kpiCrawled">0</strong><small id="kpiFailedSub">失败 0</small></div>
           <div class="kpi"><span>主结构 URL</span><strong id="kpiStructure">0</strong><small id="kpiLevelsSub">L1 0 · L2 0 · L3 0</small></div>
           <div class="kpi"><span>详情页 URL</span><strong id="kpiDetail">0</strong><small id="kpiHostsSub">域名 0</small></div>
           <div class="kpi"><span>待抓队列</span><strong id="kpiPending">0</strong><small id="kpiPendingSub">结构 0 · 详情 0</small></div>
           <div class="kpi"><span>抓取速度</span><strong id="kpiSpeed">0/s</strong><small id="kpiElapsedSub">耗时 0.0s</small></div>
+        </div>
+        <div id="crawlBreakdown" class="crawl-breakdown hidden" role="group" aria-label="按状态查看 URL 明细">
+          <button type="button" data-crawl-filter="unqueued">未入队 <strong id="countUnqueued">0</strong></button>
+          <button type="button" data-crawl-filter="skipped_pattern_limit">抽样跳过 <strong id="countSampled">0</strong></button>
+          <button type="button" data-crawl-filter="skipped">robots 跳过 <strong id="countRobots">0</strong></button>
+          <button type="button" data-crawl-filter="js_incomplete">JS 未完成 <strong id="countJsIncomplete">0</strong></button>
+          <button type="button" data-crawl-filter="redirected">重定向 <strong id="countRedirects">0</strong></button>
         </div>
       </section>
     </div>
@@ -269,7 +289,13 @@
       <div class="tab-panel" id="tab-urls" role="tabpanel" aria-labelledby="view-urls" hidden>
         <div class="filter-bar">
           <input id="filterSearch" type="search" aria-label="搜索 URL、标题、模板或错误信息" placeholder="搜索 URL、标题、模板或错误">
-          <select id="filterCrawlState" aria-label="筛选抓取状态"><option value="">全部状态</option><option value="crawled">已抓取</option><option value="failed">抓取失败</option><option value="pending">待抓取</option></select>
+          <select id="filterCrawlState" aria-label="筛选抓取状态">
+            <option value="">全部状态</option><option value="crawled">抓取成功</option><option value="failed">抓取失败</option>
+            <option value="pending">队列待抓</option><option value="in_progress">抓取中</option><option value="unqueued">未入队</option>
+            <option value="skipped_depth">深度或范围</option><option value="skipped_mode">模式跳过</option>
+            <option value="skipped_pattern_limit">抽样跳过</option><option value="skipped">robots 跳过</option>
+            <option value="js_incomplete">JS 未完成</option><option value="redirected">重定向</option>
+          </select>
           <select id="filterPhase" aria-label="筛选抓取阶段"><option value="">全部阶段</option><option value="structure">主结构</option><option value="detail">详情页</option></select>
           <select id="filterPageType" aria-label="筛选页面类型">
             <option value="">全部页面类型</option><option value="home">首页</option><option value="section">栏目页</option><option value="list">列表页</option><option value="detail">详情页</option><option value="forum">版块</option><option value="gallery">图库</option><option value="subforum">子版块</option><option value="topic">帖子</option><option value="static">静态页</option>

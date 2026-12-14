@@ -41,6 +41,10 @@
     structureMaxDepth: $("structureMaxDepth"),
     maxDepth: $("maxDepth"),
     maxPages: $("maxPages"),
+    maxSitemaps: $("maxSitemaps"),
+    maxAdapterUrls: $("maxAdapterUrls"),
+    btnSample: $("btnSample"),
+    btnVerify: $("btnVerify"),
     detailPerPatternField: $("detailPerPatternField"),
     detailPerPattern: $("detailPerPattern"),
     detailPerPatternHint: $("detailPerPatternHint"),
@@ -191,14 +195,32 @@
     els.jsRenderMode.disabled = !enabled;
   }
 
+  function syncDiscoveryLimits() {
+    els.maxSitemaps.disabled = !els.useSitemap.checked;
+    els.maxAdapterUrls.disabled = !els.enableAdapters.checked || els.crawlMode.value !== "two_phase";
+    $("queryWarning").classList.toggle("hidden", !els.ignoreQuery.checked);
+  }
+
+  function applySamplingPreset(limit) {
+    els.crawlMode.value = "two_phase";
+    state.savedDetailPerPattern = limit;
+    syncDetailPerPatternField();
+  }
+
   function updateSettingsSummary() {
     const pages = Number(els.maxPages.value || 0);
-    const limit = pages ? `${formatNumber(pages)} 页` : "不限页数";
+    const limit = pages ? `每次 ${formatNumber(pages)} 页` : "不限页数";
     const parts = [limit];
-    if (els.crawlMode.value === "two_phase") {
-      const dpp = Number(els.detailPerPattern.value || 0);
-      parts.push(dpp > 0 ? `详情 ${formatNumber(dpp)}/模板` : "详情不限");
+    const twoPhase = els.crawlMode.value === "two_phase";
+    const dpp = els.detailPerPattern.valueAsNumber;
+    els.btnSample.setAttribute("aria-pressed", String(twoPhase && dpp === 10));
+    els.btnVerify.setAttribute("aria-pressed", String(twoPhase && dpp === 0));
+    if (twoPhase) {
+      parts.push(dpp === 0 ? "逐页验证" : `详情 ${formatNumber(dpp)}/模板`);
+    } else {
+      parts.push(els.crawlMode.value === "structure_only" ? "仅主结构" : "Sitemap 与主结构");
     }
+    syncDiscoveryLimits();
     parts.push(`${els.workers.value || 6} 线程`);
     els.settingsSummary.textContent = parts.join(" · ");
   }
@@ -291,7 +313,9 @@
     els.resultDownloadBanner.classList.toggle("is-preview", isRunning);
 
     if (status === "completed") {
-      els.resultDownloadTitle.textContent = "抓取完成，汇总报告已生成";
+      els.resultDownloadTitle.textContent = [FINISH_LABELS[opts.finishReason], "汇总报告已生成"].filter(Boolean).join(" · ");
+    } else if (status === "error") {
+      els.resultDownloadTitle.textContent = "任务异常，仅显示此前生成的报告";
     } else if (status === "paused") {
       els.resultDownloadTitle.textContent = "已暂停，当前进度报告可下载";
     } else if (status === "stopped") {
@@ -326,12 +350,14 @@
       const scope = getSelectedScope();
       const custom_subpath = customSubpathOverride();
       const cache_mode = selectedCacheMode();
+      const ignore_query_params = els.ignoreQuery.checked;
       const res = await apiFetch("/api/preview-scope", {
         method: "POST",
-        body: JSON.stringify({ url: rawUrl, scope, custom_subpath, cache_mode }),
+        body: JSON.stringify({ url: rawUrl, scope, custom_subpath, cache_mode, ignore_query_params }),
       });
       if (rawUrl !== els.targetUrl.value.trim() || scope !== getSelectedScope() ||
-          custom_subpath !== customSubpathOverride() || cache_mode !== selectedCacheMode()) return;
+          custom_subpath !== customSubpathOverride() || cache_mode !== selectedCacheMode() ||
+          ignore_query_params !== els.ignoreQuery.checked) return;
       const p = res.preview;
       if (scope === "subpath" && !state.manualSubpath) els.customSubpath.value = p.subpath_prefix;
       if (!state.scopedTaskFolders) return;
@@ -370,11 +396,40 @@
     error: "执行出错",
   };
 
+  const FINISH_LABELS = {
+    exhausted: "本次队列已处理完",
+    page_limit: "已达本次访问页数上限",
+    adapter_limit: "已达接口发现上限",
+    sitemap_limit: "已达 Sitemap 文件上限",
+    structure_only: "主结构抓取结束",
+    sitemap_only: "Sitemap 与主结构入口抓取结束",
+    stopped: "已手动停止",
+    partial: "抓取结束，部分页面未完全验证",
+    error: "任务执行出错",
+    export_error: "报告导出失败",
+  };
+
+  function isLimited(reason) {
+    return ["page_limit", "adapter_limit", "sitemap_limit", "partial"].includes(reason);
+  }
+
+  function describeRun(run) {
+    const parts = [];
+    if (run.requested_this_run != null) {
+      const limit = run.max_pages > 0 ? ` / ${formatNumber(run.max_pages)}` : "";
+      parts.push(`本次访问 ${formatNumber(run.requested_this_run)}${limit} 页`);
+    }
+    if (run.remaining_sitemaps) parts.push(`剩余 ${formatNumber(run.remaining_sitemaps)} 份 Sitemap`);
+    if (run.adapter_limit_reached && run.finish_reason !== "adapter_limit") parts.push("接口已达上限");
+    return parts.join(" · ");
+  }
+
   function updateControlButtons(status) {
     state.taskStatus = status || "idle";
     const inHistory = Boolean(state.viewingDomain);
-    els.globalStatusBadge.className = `status-badge status-${inHistory ? "history" : state.taskStatus}`;
-    els.globalStatusText.textContent = inHistory ? "历史记录" : (STATUS_TEXT_MAP[state.taskStatus] || state.taskStatus);
+    const limited = state.taskStatus === "completed" && isLimited(state.latestSnapshot?.finish_reason);
+    els.globalStatusBadge.className = `status-badge status-${inHistory ? "history" : limited ? "partial" : state.taskStatus}`;
+    els.globalStatusText.textContent = inHistory ? "历史记录" : limited ? "部分完成" : (STATUS_TEXT_MAP[state.taskStatus] || state.taskStatus);
 
     const isActive = ["running", "pausing", "paused", "stopping"].includes(state.taskStatus);
     const isStopping = state.taskStatus === "stopping";
@@ -415,12 +470,14 @@
     }
   }
 
-  function updateStepper(phase, status) {
+  function updateStepper(phase, status, crawlMode) {
     const order = ["sitemap", "structure", "detail", "exporting"];
     const phaseIdx = phase === "init" ? 0 : phase === "done" ? 4 : order.indexOf(phase);
     document.querySelectorAll("#phaseStepper .step").forEach((el, idx) => {
       el.classList.remove("active", "done");
       el.removeAttribute("aria-current");
+      el.hidden = el.dataset.phase === "detail" && ["structure_only", "sitemap_only"].includes(crawlMode);
+      if (["stopped", "error"].includes(status)) return;
       if (status === "completed" || phase === "done" || idx < phaseIdx) {
         el.classList.add("done");
       } else if (idx === phaseIdx && ["running", "pausing", "paused", "stopping"].includes(status)) {
@@ -431,6 +488,8 @@
   }
 
   function updateProgress(percent) {
+    els.progressTrack.hidden = percent == null;
+    els.progressPctText.parentElement.hidden = percent == null;
     if (percent == null) {
       els.progressPctText.textContent = "—";
       els.progressFill.style.width = "0%";
@@ -445,16 +504,50 @@
     els.progressTrack.removeAttribute("aria-valuetext");
   }
 
-  function fetchStatusText(failed, incomplete, skippedPattern) {
-    const parts = [`抓取失败 ${formatNumber(failed || 0)}`];
-    if (incomplete) parts.push(`JS 未完整渲染 ${formatNumber(incomplete)} 页`);
-    if (skippedPattern) parts.push(`模板抽样跳过 ${formatNumber(skippedPattern)}`);
-    return parts.join(" · ");
+  function renderStats(stats, history = false) {
+    const added = stats.cache_mode === "supplement" && stats.cached_before_urls > 0
+      ? ` · 缓存 ${formatNumber(stats.cached_before_urls)} / 新增 ${formatNumber(stats.newly_added_urls)}` : "";
+    const total = stats.discovered_urls ?? stats.total_unique_urls;
+    els.tabUrlCount.textContent = els.kpiDiscovered.textContent = formatNumber(total);
+    const coverage = stats.coverage_pct ?? (stats.requested_urls != null && total > 0
+      ? 100 * stats.requested_urls / total : null);
+    const coverageText = $("kpiCoverage");
+    coverageText.hidden = !Number.isFinite(coverage) || !total;
+    coverageText.textContent = coverageText.hidden ? "" : `请求覆盖率 ${Number(coverage.toFixed(2))}%（含失败）`;
+    els.kpiSitemapSub.textContent = `Sitemap ${formatNumber(stats.sitemap_urls)}${added}`;
+    els.kpiCrawled.textContent = formatNumber(stats.crawled_pages);
+    els.kpiStructure.textContent = formatNumber(stats.structure_urls);
+    els.kpiLevelsSub.textContent = [1, 2, 3].map(n => `L${n} ${formatNumber(stats[`l${n}_count`])}`).join(" · ");
+    els.kpiDetail.textContent = formatNumber(stats.detail_urls);
+    els.kpiHostsSub.textContent = `域名 ${formatNumber(stats.host_count)}`;
+    els.kpiPending.textContent = formatNumber((stats.pending_structure || 0) + (stats.pending_detail || 0));
+    els.kpiPendingSub.textContent = `结构 ${formatNumber(stats.pending_structure)} · 详情 ${formatNumber(stats.pending_detail)}`;
+    els.kpiSpeed.textContent = history ? "—" : `${Number(stats.pages_per_sec || 0).toFixed(1)}/s`;
+    els.kpiElapsedSub.textContent = history && stats.elapsed_seconds == null
+      ? "历史快照" : `耗时 ${Number(stats.elapsed_seconds || 0).toFixed(1)}s`;
+    const parts = [];
+    if (stats.html_pages != null) parts.push(`HTML ${formatNumber(stats.html_pages)}`);
+    if (stats.failed_pages != null) parts.push(`失败 ${formatNumber(stats.failed_pages)}`);
+    els.kpiFailedSub.textContent = parts.join(" · ");
+    const counts = {
+      countUnqueued: stats.unqueued_urls,
+      countSampled: stats.skipped_by_pattern_limit,
+      countRobots: stats.skipped_robots,
+      countJsIncomplete: stats.js_incomplete_pages,
+      countRedirects: stats.redirect_urls,
+    };
+    for (const [id, count] of Object.entries(counts)) {
+      $(id).textContent = formatNumber(count);
+      $(id).parentElement.hidden = !count;
+    }
+    $("crawlBreakdown").classList.toggle("hidden", !Object.values(counts).some(Boolean));
   }
 
   function snapshotDataKey(snap) {
     if (!snap) return "";
-    return `${snap.task_id}:${snap.discovered_urls}:${snap.crawled_pages}:${snap.failed_pages}:${snap.status}`;
+    return [snap.task_id, snap.discovered_urls, snap.crawled_pages, snap.failed_pages, snap.status,
+      snap.pending_structure, snap.pending_detail, snap.js_incomplete_pages, snap.skipped_by_pattern_limit,
+      snap.unqueued_urls, snap.skipped_robots, snap.redirect_urls, snap.requested_this_run].join(":");
   }
 
   function renderSnapshot(snap, selectTask = false) {
@@ -470,7 +563,11 @@
     if (state.viewingDomain) return;
     els.historyActionBar.classList.add("hidden");
     els.logHint.textContent = "按时间查看抓取、暂停和导出事件。";
-    updateStepper(snap.phase, snap.status);
+    if (snap.status === "completed" && isLimited(snap.finish_reason)) {
+      updateStepper("", "", snap.crawl_mode);
+    } else {
+      updateStepper(snap.phase, snap.status, snap.crawl_mode);
+    }
 
     els.viewingDomainTag.classList.remove("hidden");
     els.viewingDomainTag.textContent = `output/${snap.domain_dir_name}/`;
@@ -484,35 +581,22 @@
 
     const pausedHint = snap.status === "paused" ? "（已暂停，可随时继续）" : snap.status === "stopping" ? "（正在收尾导出…）" : "";
     const cacheHint = snap.cache_mode === "new" ? "独立任务" : snap.cache_mode === "clear" ? "清除缓存重抓" : "基于缓存补充";
-    const sampleHint = snap.crawl_mode === "two_phase" && snap.detail_per_pattern > 0 ? `详情 ${snap.detail_per_pattern}/模板` : "";
-    els.phaseLabelText.textContent = `${snap.phase_label}${pausedHint}`;
-    els.phaseContextText.textContent = [cacheHint, sampleHint, snap.scope_description].filter(Boolean).join(" · ");
-    updateProgress(snap.progress_pct);
+    const sampleHint = snap.crawl_mode === "two_phase"
+      ? (snap.detail_per_pattern > 0 ? `详情 ${snap.detail_per_pattern}/模板` : "逐页验证") : "";
+    const ended = ["stopped", "completed", "error"].includes(snap.status);
+    els.phaseLabelText.textContent = ended
+      ? FINISH_LABELS[snap.finish_reason] || STATUS_TEXT_MAP[snap.status]
+      : `${snap.phase_label}${pausedHint}`;
+    els.phaseContextText.textContent = [describeRun(snap), cacheHint, sampleHint, snap.scope_description].filter(Boolean).join(" · ");
+    updateProgress(ended && isLimited(snap.finish_reason) ? null : snap.progress_pct);
     els.currentUrlText.textContent = snap.current_url || "-";
 
-    els.kpiDiscovered.textContent = formatNumber(snap.discovered_urls);
-    const addedTxt =
-      snap.cache_mode === "supplement" && snap.cached_before_urls > 0
-        ? ` · 缓存 ${formatNumber(snap.cached_before_urls)} / 新增 +${formatNumber(snap.newly_added_urls)}`
-        : "";
-    els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(snap.sitemap_urls)}${addedTxt}`;
-    els.kpiCrawled.textContent = formatNumber(snap.crawled_pages);
-    els.kpiFailedSub.textContent = fetchStatusText(snap.failed_pages, snap.js_incomplete_pages, snap.skipped_by_pattern_limit);
-    els.kpiStructure.textContent = formatNumber(snap.structure_urls);
-    els.kpiLevelsSub.textContent = `L1: ${snap.l1_count} · L2: ${snap.l2_count} · L3: ${snap.l3_count}`;
-    els.kpiDetail.textContent = formatNumber(snap.detail_urls);
-    els.kpiHostsSub.textContent = `域名数: ${snap.host_count}`;
-    const pendingTotal = (snap.pending_structure || 0) + (snap.pending_detail || 0);
-    els.kpiPending.textContent = formatNumber(pendingTotal);
-    els.kpiPendingSub.textContent = `结构: ${snap.pending_structure} · 详细: ${snap.pending_detail}`;
-    els.kpiSpeed.textContent = `${Number(snap.pages_per_sec || 0).toFixed(1)}/s`;
-    els.kpiElapsedSub.textContent = `耗时: ${Number(snap.elapsed_seconds || 0).toFixed(1)}s`;
-
-    els.tabUrlCount.textContent = formatNumber(snap.discovered_urls);
+    renderStats(snap);
     els.exportDirFullPath.textContent = snap.output_dir || "-";
     renderFiles(snap.domain_dir_name, snap.exported_files || [], snap.split_domain_dirs || []);
     renderResultDownloadBanner(snap.domain_dir_name, snap.exported_files || [], {
       status: snap.status,
+      finishReason: snap.finish_reason,
       preferredXlsx: snap.xlsx_filename,
       totalUrls: snap.discovered_urls,
     });
@@ -691,6 +775,88 @@
 
   // ---------------- URLs Table Rendering ----------------
 
+  const QUEUE_LABELS = {
+    pending: "队列待抓", in_progress: "抓取中", unqueued: "未入队", skipped: "robots 跳过",
+    skipped_pattern_limit: "抽样跳过", skipped_depth: "超过深度", skipped_mode: "模式跳过",
+  };
+  const SKIP_REASONS = {
+    robots: "robots.txt 访问限制", pattern_limit: "已达详情页模板抽样上限",
+    depth_limit: "超过抓取深度", mode: "当前模式不访问此类页面", out_of_scope: "超出抓取范围",
+  };
+  const JS_LABELS = {
+    passed: "渲染成功", failed: "渲染失败", warning: "渲染不完整",
+    skipped: "未能渲染", off: "已关闭", no_script: "未检测到脚本", not_needed: "无需渲染",
+  };
+
+  function renderUrlState(item) {
+    let queue = QUEUE_LABELS[item.queue_status];
+    if (item.queue_status === "unqueued" && item.is_crawled) queue = "";
+    if (item.skip_reason === "out_of_scope") queue = "范围限制";
+    const status = Number(item.http_status);
+    const original = Number(item.original_status);
+    const labels = [];
+    const failed = item.is_crawled === -1 || status >= 400 || item.queue_status === "failed";
+    if (queue) labels.push(`<span class="pill pill-pending">${escapeHtml(queue)}</span>`);
+    if (status || failed) {
+      const prefix = original >= 300 && original < 400 && original !== status ? `${original} → ` : "";
+      const kind = failed ? "err" : status >= 300 ? "warn" : "ok";
+      const label = queue ? "上次 " : "";
+      labels.push(`<span class="pill pill-${kind}">${label}${prefix}${status || "ERR"}</span>`);
+    } else if (!queue) {
+      labels.push(`<span class="pill pill-pending">${item.is_crawled === 1 ? "API" : "仅发现"}</span>`);
+    }
+    if (["failed", "warning", "skipped"].includes(item.js_status)) {
+      labels.push(`<span class="pill pill-warn">JS ${JS_LABELS[item.js_status]}</span>`);
+    }
+    return labels.join("");
+  }
+
+  function decodeJson(value) {
+    if (!value || typeof value !== "string") return value;
+    try { return JSON.parse(value); } catch (_) { return null; }
+  }
+
+  function renderUrlEvidence(item, expanded) {
+    const rows = [];
+    const add = (name, value) => {
+      if (value == null || value === "") return;
+      rows.push(`<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`);
+    };
+    add("来源页", item.parent_url);
+    add("内容类型", item.content_type);
+    add("首次响应", item.original_status || "");
+    const hops = decodeJson(item.redirect_chain);
+    if (Array.isArray(hops)) {
+      for (const hop of hops) {
+        if (hop?.to) add(`跳转 ${hop.status_code || ""}`, hop.to);
+      }
+    }
+    if (item.final_url && item.final_url !== item.url) add("最终地址", item.final_url);
+    add("Canonical", item.canonical_url);
+    const seo = decodeJson(item.extra_json)?.seo;
+    add("原始 H1", seo?.h1);
+    add("页面描述", seo?.description);
+    add("Meta robots", seo?.meta_robots);
+    if (Array.isArray(seo?.schema_types)) add("Schema 类型", seo.schema_types.join("、"));
+    if (Array.isArray(seo?.hreflang)) {
+      for (const alternate of seo.hreflang) {
+        if (alternate?.href) add(`hreflang ${alternate.lang || ""}`, alternate.href);
+      }
+    }
+    add("JS 状态", JS_LABELS[item.js_status] || item.js_status);
+    add("JS 异常", item.js_error);
+    add("渲染后标题", item.rendered_title);
+    add("渲染后 H1", item.rendered_h1);
+    add("渲染后规范页", item.rendered_canonical);
+    if (item.rendered_body_length || ["passed", "warning"].includes(item.js_status)) {
+      add("渲染后正文", `${formatNumber(item.rendered_body_length)} 字符`);
+    }
+    add("正文指纹", item.content_hash);
+    if (!rows.length) return "";
+    return `<details class="url-evidence" data-url="${escapeHtml(item.url)}"${expanded ? " open" : ""}>
+      <summary>抓取详情</summary><dl>${rows.join("")}</dl></details>`;
+  }
+
   function renderUrlsTable(data) {
     state.totalUrls = data.total || 0;
     const items = data.items || [];
@@ -707,31 +873,27 @@
       return;
     }
 
+    const openRows = new Set(Array.from(els.urlsTableBody.querySelectorAll("details[open]"), el => el.dataset.url));
     els.urlsTableBody.innerHTML = items
       .map((item) => {
         const phaseCls = item.phase === "structure" ? "pill-structure" : "pill-detail";
-        const phaseTxt = item.phase === "structure" ? "主结构" : "详细页";
+        const phaseTxt = item.phase === "structure" ? "主结构" : "详情阶段";
         const levels = [item.l1, item.l2, item.l3].filter(Boolean).join(" / ") || "-";
-        let statusHtml = `<span class="pill pill-pending">待抓</span>`;
-        if (item.http_status >= 200 && item.http_status < 400 && item.is_crawled !== -1) {
-          statusHtml = `<span class="pill pill-ok">${item.http_status}</span>`;
-        } else if (item.http_status >= 400 || item.is_crawled === -1) {
-          statusHtml = `<span class="pill pill-err" title="${escapeHtml(item.error_msg || "")}">${item.http_status || "ERR"}</span>`;
-        } else if (item.is_crawled === 1) {
-          statusHtml = `<span class="pill pill-ok">API</span>`;
-        }
-        const errBlock = item.error_msg ? `<div class="url-cell-err">失败原因：${escapeHtml(item.error_msg)}</div>` : "";
+        const reason = SKIP_REASONS[item.skip_reason] || item.skip_reason;
+        const errBlock = item.error_msg ? `<div class="url-cell-err">${escapeHtml(item.error_msg)}</div>` : "";
         return `
           <tr>
             <td>
               <a class="url-cell-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${escapeHtml(item.url)}</a>
               ${item.title ? `<div class="url-cell-title">${escapeHtml(item.title)}</div>` : ""}
+              ${reason ? `<div class="url-cell-title">${escapeHtml(reason)}</div>` : ""}
               ${errBlock}
               <div><a class="url-simulate" href="/crawler-test?url=${encodeURIComponent(item.url)}">爬虫模拟</a></div>
+              ${renderUrlEvidence(item, openRows.has(item.url))}
             </td>
-            <td>${statusHtml}</td>
+            <td><div class="url-status">${renderUrlState(item)}</div></td>
             <td><span class="pill ${phaseCls}">${phaseTxt}</span></td>
-            <td><span class="pill pill-type">${escapeHtml(item.page_type)}</span></td>
+            <td><span class="pill pill-type">${item.is_pagination ? "分页" : escapeHtml(item.page_type)}</span></td>
             <td>${escapeHtml(levels)}</td>
             <td>${item.depth}</td>
             <td><code>${escapeHtml(item.sources || "-")}</code></td>
@@ -828,11 +990,18 @@
     });
     const key = (domain ? `dom:${domain}` : snapshotDataKey(state.latestSnapshot)) + "|" + params.toString();
     if (!force && !domain && key === state.lastUrlsDataKey) return;
+    const request = Symbol();
+    state.urlsRequest = request;
     try {
       const res = await apiFetch(domain
         ? `/api/domains/${encodeURIComponent(domain)}/urls?${params}`
         : `/api/tasks/${encodeURIComponent(taskId)}/urls?${params}`);
-      if (domain === state.viewingDomain && taskId === state.taskId && page === state.page) {
+      if (state.urlsRequest === request && domain === state.viewingDomain && taskId === state.taskId && page === state.page) {
+        const last = Math.max(1, Math.ceil(res.total / state.pageSize));
+        if (page > last) {
+          state.page = last;
+          return refreshUrlsTable(true);
+        }
         state.lastUrlsDataKey = key;
         renderUrlsTable(res);
       }
@@ -963,6 +1132,14 @@
       return;
     }
 
+    for (const field of document.querySelectorAll(".params-grid input[type=number]:enabled")) {
+      if (field.value === "" || !field.checkValidity() || !Number.isSafeInteger(field.valueAsNumber)) {
+        $("advancedSettings").open = true;
+        field.focus();
+        showToast(`请为「${field.labels[0].firstChild.textContent.trim()}」填写有效整数`, "error");
+        return;
+      }
+    }
     const crawlMode = els.crawlMode.value;
     const detailPerPattern = crawlMode === "two_phase" ? Math.max(0, Number(els.detailPerPattern.value || 0)) : 0;
 
@@ -975,6 +1152,8 @@
       structure_max_depth: Number(els.structureMaxDepth.value || 2),
       max_depth: Number(els.maxDepth.value || 5),
       max_pages: Number(els.maxPages.value || 0),
+      max_sitemaps: Number(els.maxSitemaps.value || 80),
+      max_adapter_urls: Number(els.maxAdapterUrls.value || 0),
       detail_per_pattern: detailPerPattern,
       workers: Number(els.workers.value || 6),
       delay: state.config?.default_delay ?? 0.2,
@@ -1070,15 +1249,16 @@
       const st = res.stats || {};
       const sum = res.summary || {};
       const meta = res.meta || {};
-      const entryUrl = sum.entry_url || meta.entry_url || `https://${domain}/`;
-      const savedScope = sum.scope || meta.scope || "root";
+      const entryUrl = meta.entry_url || sum.entry_url || `https://${domain}/`;
+      const savedScope = meta.scope || sum.scope || "root";
+      const total = st.discovered_urls ?? sum.total_unique_urls ?? 0;
       updateControlButtons(state.taskStatus);
       els.adapterBadge.classList.toggle("hidden", !sum.adapter_name);
       els.adapterBadge.textContent = sum.adapter_name ? `适配器: ${sum.adapter_name}` : "";
       els.logHint.textContent = "历史站点的完整日志可在「导出文件」中下载 crawl.log。此处显示当前任务的实时日志。";
 
       els.historyActionBar.classList.remove("hidden");
-      els.historyActionTitle.textContent = `已爬取站点：${domain}（缓存 ${formatNumber(st.discovered_urls || sum.total_unique_urls || 0)} 条 URL）`;
+      els.historyActionTitle.textContent = `已爬取站点：${domain}（缓存 ${formatNumber(total)} 条 URL）`;
       const scopeLabels = { root: "根目录", subdomain: "跨子域名", subpath: "子目录" };
       els.historyActionDesc.textContent = res.legacy_subpath_folder
         ? `${entryUrl} · 旧域名归档，续抓和重抓将使用对应的子目录任务。`
@@ -1086,31 +1266,19 @@
 
       els.viewingDomainTag.classList.remove("hidden");
       els.viewingDomainTag.textContent = `output/${domain}/`;
-      els.phaseLabelText.textContent = "历史快照";
-      els.phaseContextText.textContent = `output/${domain}/`;
-      const completed = sum.export_reason === "completed";
+      // A resumed task may have newer database metadata than its last exported report.
+      const finish = meta.finish_reason ?? sum.finish_reason;
+      const lastStatus = meta.last_status || sum.export_reason;
+      const completed = lastStatus === "completed" && ["exhausted", "structure_only", "sitemap_only"].includes(finish);
+      const historyStatus = FINISH_LABELS[finish] || ({ stopped: "已手动停止", paused: "已暂停", error: "任务执行出错" })[lastStatus];
+      els.phaseLabelText.textContent = ["历史快照", historyStatus].filter(Boolean).join(" · ");
+      const run = { ...sum, ...meta.request, ...meta };
+      els.phaseContextText.textContent = [describeRun(run), `output/${domain}/`].filter(Boolean).join(" · ");
       updateProgress(completed ? 100 : null);
-      updateStepper(completed ? "done" : "", completed ? "completed" : "");
+      updateStepper(completed ? "done" : "", completed ? "completed" : "", run.crawl_mode);
       els.currentUrlText.textContent = entryUrl;
 
-      els.kpiDiscovered.textContent = formatNumber(st.discovered_urls || sum.total_unique_urls || 0);
-      els.kpiSitemapSub.textContent = `Sitemap: ${formatNumber(st.sitemap_urls || 0)}`;
-      els.kpiCrawled.textContent = formatNumber(st.crawled_pages || sum.crawled_pages || 0);
-      els.kpiFailedSub.textContent = fetchStatusText(
-        st.failed_pages,
-        sum.js_incomplete_pages,
-        st.skipped_by_pattern_limit || sum.skipped_by_pattern_limit
-      );
-      els.kpiStructure.textContent = formatNumber(st.structure_urls || sum.structure_urls || 0);
-      els.kpiLevelsSub.textContent = `L1: ${st.l1_count || sum.l1_count || 0} · L2: ${st.l2_count || sum.l2_count || 0} · L3: ${st.l3_count || sum.l3_count || 0}`;
-      els.kpiDetail.textContent = formatNumber(st.detail_urls || sum.detail_urls || 0);
-      els.kpiHostsSub.textContent = `域名数: ${st.host_count || 1}`;
-      els.kpiPending.textContent = formatNumber((st.pending_structure || 0) + (st.pending_detail || 0));
-      els.kpiPendingSub.textContent = `结构: ${st.pending_structure || 0} · 详细: ${st.pending_detail || 0}`;
-      els.kpiSpeed.textContent = "-";
-      els.kpiElapsedSub.textContent = sum.elapsed_seconds ? `耗时: ${sum.elapsed_seconds}s` : "历史快照";
-
-      els.tabUrlCount.textContent = formatNumber(st.discovered_urls || sum.total_unique_urls || 0);
+      renderStats(st.discovered_urls == null ? sum : { ...sum, ...st, coverage_pct: st.coverage_pct }, true);
       els.exportDirFullPath.textContent = res.output_dir;
 
       renderStructureTree(res.tree);
@@ -1118,7 +1286,7 @@
       renderResultDownloadBanner(domain, res.files || [], {
         status: "history",
         preferredXlsx: sum.xlsx_filename || "",
-        totalUrls: st.discovered_urls || sum.total_unique_urls || 0,
+        totalUrls: total,
       });
       await refreshUrlsTable(true);
       showToast(`已加载单域名目录 output/${domain}/`, "info", 3000);
@@ -1138,6 +1306,14 @@
       els.structureTreeContainer.innerHTML = '<div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div>';
       els.urlsTableBody.innerHTML = '<tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr>';
       els.filesGrid.innerHTML = '<div class="empty-state">任务暂停、完成或手动导出后，可在这里下载文件。</div>';
+      els.phaseLabelText.textContent = "等待抓取任务";
+      els.phaseContextText.textContent = "";
+      els.currentUrlText.textContent = "—";
+      els.adapterBadge.classList.add("hidden");
+      updateProgress(0);
+      updateStepper("", "idle");
+      renderStats({ failed_pages: 0 });
+      els.tabFileCount.textContent = "0";
       updateControlButtons("idle");
       return;
     }
@@ -1153,10 +1329,16 @@
     if (!ov) return;
     const sum = ov.summary || {};
     const meta = ov.meta || {};
-    const entryUrl = sum.entry_url || meta.entry_url || `https://${ov.domain}/`;
-    const savedScope = sum.scope || meta.scope || "root";
+    const entryUrl = meta.entry_url || sum.entry_url || `https://${ov.domain}/`;
+    const savedScope = meta.scope || sum.scope || "root";
 
     els.targetUrl.value = entryUrl;
+    if (typeof meta.request?.ignore_query_params === "boolean") {
+      els.ignoreQuery.checked = meta.request.ignore_query_params;
+    } else if (entryUrl.includes("?")) {
+      els.ignoreQuery.checked = false;
+    }
+    syncDiscoveryLimits();
     setSelectedScope(savedScope);
     const savedPrefix = meta.request?.custom_subpath || "";
     state.manualSubpath = Boolean(savedPrefix);
@@ -1262,6 +1444,12 @@
     });
 
     els.crawlMode.addEventListener("change", syncDetailPerPatternField);
+    els.btnSample.addEventListener("click", () => applySamplingPreset(10));
+    els.btnVerify.addEventListener("click", () => applySamplingPreset(0));
+    for (const field of [els.useSitemap, els.enableAdapters, els.ignoreQuery]) {
+      field.addEventListener("change", syncDiscoveryLimits);
+    }
+    els.ignoreQuery.addEventListener("change", scheduleScopePreview);
     els.detailPerPattern.addEventListener("input", () => {
       if (!els.detailPerPattern.disabled) {
         const val = Number(els.detailPerPattern.value);
@@ -1374,7 +1562,8 @@
       state.page = 1;
       refreshUrlsTable(true);
     });
-    els.btnFilterClear.addEventListener("click", () => {
+    function clearFilters() {
+      clearTimeout(filterDebounce);
       els.filterSearch.value = "";
       els.filterCrawlState.value = "";
       els.filterPhase.value = "";
@@ -1382,7 +1571,18 @@
       els.filterL1.value = "";
       els.filterL2.value = "";
       state.page = 1;
+    }
+    els.btnFilterClear.addEventListener("click", () => {
+      clearFilters();
       refreshUrlsTable(true);
+    });
+    document.querySelectorAll("[data-crawl-filter]").forEach((button) => {
+      button.addEventListener("click", () => {
+        clearFilters();
+        els.filterCrawlState.value = button.dataset.crawlFilter;
+        switchTab("urls");
+        $("liveResultSection").scrollIntoView({ block: "start" });
+      });
     });
 
     els.btnPrevPage.addEventListener("click", () => {
@@ -1424,6 +1624,8 @@
       els.structureMaxDepth.value = cfg.structure_max_depth ?? 2;
       els.maxDepth.value = cfg.default_max_depth ?? 5;
       els.maxPages.value = cfg.default_max_pages ?? 2000;
+      els.maxSitemaps.value = cfg.default_max_sitemaps ?? cfg.max_sitemaps ?? 80;
+      els.maxAdapterUrls.value = cfg.default_max_adapter_urls ?? cfg.max_adapter_urls ?? 0;
       state.savedDetailPerPattern = cfg.default_detail_per_pattern ?? 10;
       els.workers.value = cfg.default_workers ?? 6;
       syncDetailPerPatternField();
@@ -1435,9 +1637,10 @@
       syncJsRenderModeField();
 
       els.ignoreQuery.checked = Boolean(cfg.ignore_query_params);
-      els.respectRobots.checked = Boolean(cfg.respect_robots);
+      els.respectRobots.checked = cfg.respect_robots !== false;
       els.enableAdapters.checked = Boolean(cfg.enable_site_adapters);
       els.splitSubdomains.checked = Boolean(cfg.split_subdomain_output);
+      syncDiscoveryLimits();
 
       if (Array.isArray(data.adapters) && data.adapters.length > 0) {
         const names = data.adapters.map((a) => a.display_name || a.name).join("、");

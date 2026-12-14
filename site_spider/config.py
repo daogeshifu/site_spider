@@ -102,8 +102,6 @@ DEFAULT_STRIP_PARAMS: tuple[str, ...] = (
     "fbclid",
     "gclid",
     "spm",
-    "from",
-    "ref",
 )
 
 DEFAULT_EXCLUDE_EXTENSIONS: tuple[str, ...] = (
@@ -142,6 +140,8 @@ class AppConfig:
     structure_max_depth: int = 2
     default_max_depth: int = 5
     default_max_pages: int = 2000
+    default_max_sitemaps: int = 80
+    default_max_adapter_urls: int = 0
     default_detail_per_pattern: int = 10
     default_workers: int = 6
     default_delay: float = 0.2
@@ -178,7 +178,7 @@ class AppConfig:
 
     # Rules
     use_sitemap: bool = True
-    respect_robots: bool = False
+    respect_robots: bool = True
     ignore_query_params: bool = False
     strip_query_params: tuple[str, ...] = DEFAULT_STRIP_PARAMS
     exclude_extensions: tuple[str, ...] = DEFAULT_EXCLUDE_EXTENSIONS
@@ -202,6 +202,8 @@ class AppConfig:
             "structure_max_depth": self.structure_max_depth,
             "default_max_depth": self.default_max_depth,
             "default_max_pages": self.default_max_pages,
+            "default_max_sitemaps": self.default_max_sitemaps,
+            "default_max_adapter_urls": self.default_max_adapter_urls,
             "default_detail_per_pattern": self.default_detail_per_pattern,
             "default_workers": self.default_workers,
             "default_delay": self.default_delay,
@@ -264,6 +266,8 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         structure_max_depth=_as_int(get("STRUCTURE_MAX_DEPTH"), 2, min_val=1),
         default_max_depth=_as_int(get("DEFAULT_MAX_DEPTH"), 5, min_val=1),
         default_max_pages=_as_int(get("DEFAULT_MAX_PAGES"), 2000, min_val=0),
+        default_max_sitemaps=_as_int(get("DEFAULT_MAX_SITEMAPS"), 80, min_val=0),
+        default_max_adapter_urls=_as_int(get("DEFAULT_MAX_ADAPTER_URLS"), 0, min_val=0),
         default_detail_per_pattern=_as_int(get("DEFAULT_DETAIL_PER_PATTERN"), 10, min_val=0),
         default_workers=_as_int(get("DEFAULT_WORKERS"), 6, min_val=1),
         default_delay=_as_float(get("DEFAULT_DELAY"), 0.2, min_val=0.0),
@@ -279,7 +283,7 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         use_sitemap=_as_bool(get("USE_SITEMAP"), True),
         discover_js_links=_as_bool(get("DISCOVER_JS_LINKS"), True),
         js_render_mode=js_render_mode,
-        respect_robots=_as_bool(get("RESPECT_ROBOTS"), False),
+        respect_robots=_as_bool(get("RESPECT_ROBOTS"), True),
         ignore_query_params=_as_bool(get("IGNORE_QUERY_PARAMS"), False),
         strip_query_params=_as_csv_tuple(get("STRIP_QUERY_PARAMS"), DEFAULT_STRIP_PARAMS),
         exclude_extensions=_as_csv_tuple(get("EXCLUDE_EXTENSIONS"), DEFAULT_EXCLUDE_EXTENSIONS),

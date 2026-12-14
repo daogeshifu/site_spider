@@ -15,11 +15,12 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 6
 _NON_RETRY_CLIENT_STATUSES = {400, 401, 403, 404, 405, 410, 451}
 _BINARY_MIME_PREFIXES = (
     "image/",
@@ -49,6 +50,11 @@ class HttpResponse:
     content_type: str
     body: bytes
     headers: dict[str, str]
+    # Keep the inherited order used by runtime.network.Response's positional constructor.
+    request_headers: dict[str, str] = field(default_factory=dict, kw_only=True)
+    truncated: bool = field(default=False, kw_only=True)
+    redirect_chain: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
+    redirect_blocked_reason: str = field(default="", kw_only=True)
 
     def text(self) -> str:
         charset = "utf-8"
@@ -90,6 +96,21 @@ def _is_binary_content_type(content_type: str) -> bool:
     return any(mime.startswith(prefix) for prefix in _BINARY_MIME_PREFIXES)
 
 
+def _redirect_target(current_url: str, location: str) -> tuple[str, str]:
+    if not location:
+        return "", "重定向缺少 Location"
+    try:
+        target = urldefrag(urljoin(current_url, location)).url
+        parts = urlsplit(target)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.port == 0:
+            return target, "重定向目标不是有效的 HTTP 或 HTTPS 地址"
+        if parts.username is not None or parts.password is not None:
+            return "", "重定向目标包含账号或密码"
+        return target, ""
+    except ValueError:
+        return "", "重定向目标地址无效"
+
+
 class ResilientHttpClient:
     """Thread-safe HTTP client with Keep-Alive pool, SSRF guard, Retry-After backoff, and pause/stop hooks."""
 
@@ -107,6 +128,7 @@ class ResilientHttpClient:
         allow_fake_ip: bool = False,
         pause_check: Callable[[], None] | None = None,
         stop_event: threading.Event | None = None,
+        redirect_guard: Callable[[str, str], str] | None = None,
     ) -> None:
         self.user_agent = user_agent
         self.accept_language = accept_language
@@ -120,6 +142,7 @@ class ResilientHttpClient:
         self.allow_fake_ip = allow_fake_ip
         self.pause_check = pause_check
         self.stop_event = stop_event
+        self.redirect_guard = redirect_guard
 
         if verify_ssl:
             self._ssl_ctx = ssl.create_default_context()
@@ -130,6 +153,7 @@ class ResilientHttpClient:
         self._host_lock = threading.Lock()
         self._host_next_allowed: dict[str, float] = {}
         self._host_min_delay: dict[str, float] = {}
+        self._host_last_started: dict[str, float] = {}
 
         # Thread-local Keep-Alive connection pool for direct connections
         self._pool_local = threading.local()
@@ -142,7 +166,7 @@ class ResilientHttpClient:
             return
         with self._host_lock:
             current = self._host_min_delay.get(clean, 0.0)
-            self._host_min_delay[clean] = max(current, min(30.0, float(delay_seconds)))
+            self._host_min_delay[clean] = max(current, float(delay_seconds))
 
     def note_host_backoff(self, host: str, seconds: float) -> None:
         clean = (host or "").strip().lower()
@@ -156,19 +180,22 @@ class ResilientHttpClient:
 
     def _wait_host_budget(self, host: str) -> None:
         clean = (host or "").strip().lower()
-        now = time.monotonic()
-        wait_sec = 0.0
-        with self._host_lock:
-            min_d = max(self.delay, self._host_min_delay.get(clean, 0.0))
-            next_ok = self._host_next_allowed.get(clean, 0.0)
-            if next_ok > now:
-                wait_sec = next_ok - now
-            if min_d > 0:
-                jitter = min_d * random.uniform(0.7, 1.3)
-                wait_sec = max(wait_sec, jitter)
-                self._host_next_allowed[clean] = max(now, next_ok) + jitter * 0.5
-        if wait_sec > 0:
-            self._sleep_interruptible(wait_sec)
+        # Claim only an immediately available slot. Sleeping workers must recheck
+        # after a pause or Retry-After so they cannot start together on wakeup.
+        while True:
+            with self._host_lock:
+                now = time.monotonic()
+                min_delay = self._host_min_delay.get(clean, 0.0)
+                next_ok = self._host_next_allowed.get(clean, 0.0)
+                if clean in self._host_last_started:
+                    # A newly parsed Crawl-delay applies after the robots request itself.
+                    next_ok = max(next_ok, self._host_last_started[clean] + min_delay)
+                if now >= next_ok:
+                    gap = max(min_delay, self.delay * random.uniform(1.0, 1.1))
+                    self._host_last_started[clean] = now
+                    self._host_next_allowed[clean] = now + gap
+                    return
+            self._sleep_interruptible(next_ok - now)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0:
@@ -190,19 +217,29 @@ class ResilientHttpClient:
                 time.sleep(chunk)
 
     def _decompress(self, raw: bytes, encoding: str, max_bytes: int = 12 * 1024 * 1024) -> bytes:
+        return self._decode_body(raw, encoding, max_bytes)[0]
+
+    @staticmethod
+    def _decode_body(raw: bytes, encoding: str, max_bytes: int) -> tuple[bytes, bool]:
         enc = (encoding or "").lower().strip()
-        if enc not in ("gzip", "x-gzip", "deflate"):
-            return raw[:max_bytes]
+        if enc not in ("gzip", "x-gzip", "deflate") or not raw:
+            return raw[:max_bytes], len(raw) > max_bytes
         try:
-            bits = 16 + zlib.MAX_WBITS if enc in ("gzip", "x-gzip") else zlib.MAX_WBITS
-            return zlib.decompressobj(bits).decompress(raw, max_bytes + 1)[:max_bytes]
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS if enc != "deflate" else zlib.MAX_WBITS)
+            decoded = stream.decompress(raw, max_bytes + 1)
         except zlib.error:
-            if enc == "deflate":
-                try:
-                    return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, max_bytes + 1)[:max_bytes]
-                except zlib.error:
-                    return raw[:max_bytes]
-            return raw[:max_bytes]
+            if enc != "deflate":
+                raise
+            stream = zlib.decompressobj(-zlib.MAX_WBITS)
+            decoded = stream.decompress(raw, max_bytes + 1)
+        return decoded[:max_bytes], len(decoded) > max_bytes or not stream.eof
+
+    def _read_body(self, response: http.client.HTTPResponse, encoding: str, max_bytes: int) -> tuple[bytes, bool]:
+        """Bound the wire and decoded bodies independently, including proxied responses."""
+        wire = response.read(max_bytes + 1)
+        decoded, partial = self._decode_body(wire, encoding, max_bytes)
+        unread = getattr(response, "length", None)
+        return decoded, partial or len(wire) > max_bytes or (isinstance(unread, int) and unread > 0)
 
     def _get_pool(self) -> OrderedDict[tuple[str, str, int], http.client.HTTPConnection]:
         pool = getattr(self._pool_local, "conns", None)
@@ -348,11 +385,10 @@ class ResilientHttpClient:
                     resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                     content_type = resp_headers.get("content-type", "")
                     if skip_binary_body and _is_binary_content_type(content_type):
-                        raw = b""
+                        raw, truncated = b"", False
                     else:
-                        raw = resp.read(max_bytes)
-                        raw = self._decompress(raw, resp_headers.get("content-encoding", ""), max_bytes=max_bytes)
-                    return HttpResponse(url=url, status=status, content_type=content_type, body=raw, headers=resp_headers)
+                        raw, truncated = self._read_body(resp, resp_headers.get("content-encoding", ""), max_bytes)
+                    return HttpResponse(url, status, content_type, raw, resp_headers, truncated=truncated)
             finally:
                 conn.close()
 
@@ -375,16 +411,13 @@ class ResilientHttpClient:
                 if skip_binary_body and _is_binary_content_type(content_type):
                     resp.close()
                     self._discard_conn(key, conn)
-                    raw = b""
+                    raw, truncated = b"", False
                 else:
-                    raw = resp.read(max_bytes + 1)
-                    truncated_read = len(raw) > max_bytes
-                    raw = raw[:max_bytes]
-                    raw = self._decompress(raw, resp_headers.get("content-encoding", ""), max_bytes=max_bytes)
-                    if truncated_read or "close" in conn_hdr or resp.will_close:
+                    raw, truncated = self._read_body(resp, resp_headers.get("content-encoding", ""), max_bytes)
+                    if truncated or "close" in conn_hdr or resp.will_close:
                         resp.close()
                         self._discard_conn(key, conn)
-                return HttpResponse(url=url, status=status, content_type=content_type, body=raw, headers=resp_headers)
+                return HttpResponse(url, status, content_type, raw, resp_headers, truncated=truncated)
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
                 self._discard_conn(key, conn)
                 if reused and retry_stale:
@@ -404,6 +437,7 @@ class ResilientHttpClient:
         max_bytes: int = 12 * 1024 * 1024,
         allow_non_2xx: bool = False,
         skip_binary_body: bool = False,
+        redirect_allowed: Callable[[str], bool] | None = None,
     ) -> HttpResponse:
         req_headers = {
             "User-Agent": self.user_agent,
@@ -426,9 +460,11 @@ class ResilientHttpClient:
             current_url = url
             current_method = method
             current_data = data
+            chain: list[dict[str, Any]] = []
+            visited = {(method, urldefrag(url).url)}
             try:
                 resp: HttpResponse | None = None
-                for _hop in range(7):
+                for hop in range(_MAX_REDIRECTS + 1):
                     hop_host = (urlsplit(current_url).hostname or "").lower()
                     self._wait_host_budget(hop_host)
                     resp = self._single_hop(
@@ -439,18 +475,32 @@ class ResilientHttpClient:
                         max_bytes=max_bytes,
                         skip_binary_body=skip_binary_body,
                     )
-                    if resp.status in _REDIRECT_STATUSES and resp.headers.get("location"):
-                        next_url = urljoin(current_url, resp.headers["location"].strip())
-                        if resp.status in (301, 302, 303) and current_method not in ("GET", "HEAD"):
-                            current_method = "GET"
-                            current_data = None
-                        current_url = next_url
-                        continue
-                    break
-                else:
-                    raise RuntimeError(f"重定向次数过多: {url}")
-
+                    if resp.status not in _REDIRECT_STATUSES:
+                        break
+                    next_url, reason = _redirect_target(current_url, resp.headers.get("location", "").strip())
+                    chain.append({"from": current_url, "to": next_url, "status_code": resp.status})
+                    if resp.status in (301, 302, 303) and current_method not in ("GET", "HEAD"):
+                        current_method = "GET"
+                        current_data = None
+                    if not reason:
+                        if (current_method, next_url) in visited:
+                            reason = "重定向循环"
+                        elif hop == _MAX_REDIRECTS:
+                            reason = "重定向次数过多"
+                        elif skip_binary_body and self.redirect_guard is not None:
+                            reason = self.redirect_guard(current_url, next_url)
+                        elif redirect_allowed and not redirect_allowed(next_url):
+                            # API and sitemap hosts may differ from the target website.
+                            # Loading robots.txt itself never sets this callback.
+                            reason = "robots.txt 未允许访问重定向目标"
+                    if reason:
+                        resp.redirect_chain = chain
+                        resp.redirect_blocked_reason = reason
+                        return resp
+                    visited.add((current_method, next_url))
+                    current_url = next_url
                 assert resp is not None
+                resp.redirect_chain = chain
                 status = resp.status
                 if status in _NON_RETRY_CLIENT_STATUSES:
                     if allow_non_2xx:
@@ -481,6 +531,10 @@ class ResilientHttpClient:
                     self._sleep_interruptible(backoff)
             except (FetchError, ValueError) as exc:
                 # SSRF blocks or invalid URLs should fail immediately without pointless retries.
+                if skip_binary_body and chain and resp is not None:
+                    resp.redirect_chain = chain
+                    resp.redirect_blocked_reason = f"重定向目标不可访问（{exc}）"
+                    return resp
                 raise RuntimeError(str(exc)) from exc
             except (
                 urllib.error.URLError,
@@ -488,9 +542,14 @@ class ResilientHttpClient:
                 TimeoutError,
                 http.client.HTTPException,
                 ConnectionError,
+                zlib.error,
                 OSError,
             ) as exc:
                 last_err = exc
+                if attempt == self.retries and skip_binary_body and chain and resp is not None:
+                    resp.redirect_chain = chain
+                    resp.redirect_blocked_reason = f"请求重定向目标失败（{exc}）"
+                    return resp
                 if attempt < self.retries:
                     backoff = min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
                     self._sleep_interruptible(backoff)
@@ -504,6 +563,7 @@ class ResilientHttpClient:
         payload: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         validate: Callable[[dict[str, Any]], None] | None = None,
+        redirect_allowed: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         req_headers = {"Accept": "application/json"}
         data: bytes | None = None
@@ -514,7 +574,9 @@ class ResilientHttpClient:
             req_headers.update(headers)
         attempts = self.retries if validate else 1
         for attempt in range(1, attempts + 1):
-            resp = self.request(url, method=method, headers=req_headers, data=data)
+            resp = self.request(url, method=method, headers=req_headers, data=data, redirect_allowed=redirect_allowed)
+            if resp.redirect_blocked_reason:
+                raise ValueError(resp.redirect_blocked_reason)
             try:
                 result = json.loads(resp.body)
                 if validate:

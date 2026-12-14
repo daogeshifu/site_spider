@@ -40,7 +40,7 @@ class CrawlRequest:
     timeout: int = 20
     retries: int = 3
     use_sitemap: bool = True
-    respect_robots: bool = False
+    respect_robots: bool = True
     ignore_query_params: bool = False
     enable_site_adapters: bool = True
     split_subdomain_output: bool = True
@@ -50,6 +50,8 @@ class CrawlRequest:
     discover_js_links: bool = True
     js_render_mode: str = "auto"  # auto | structure_only | all | off
     cache_dir: str = ""
+    max_sitemaps: int = 80
+    max_adapter_urls: int = 0
 
     def effective_cache_mode(self) -> str:
         if self.reset_progress or self.cache_mode == "clear":
@@ -117,6 +119,17 @@ class TaskSnapshot:
     failed_pages: int = 0
     js_incomplete_pages: int = 0
     skipped_by_pattern_limit: int = 0
+    unqueued_urls: int = 0
+    skipped_robots: int = 0
+    html_pages: int = 0
+    redirect_urls: int = 0
+    requested_this_run: int = 0
+    requested_urls: int = 0
+    coverage_pct: float = 0.0
+    finish_reason: str = ""
+    remaining_sitemaps: int = 0
+    adapter_limit_reached: bool = False
+    sitemap_limit_reached: bool = False
     l1_count: int = 0
     l2_count: int = 0
     l3_count: int = 0
@@ -124,7 +137,7 @@ class TaskSnapshot:
 
     max_pages: int = 2000
     detail_per_pattern: int = 10
-    progress_pct: float = 0.0
+    progress_pct: float | None = 0.0
     pages_per_sec: float = 0.0
     elapsed_seconds: float = 0.0
     started_at: str = ""

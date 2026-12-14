@@ -68,7 +68,11 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
 
     def discover_gateway(self, homepage_html: str = "") -> tuple[str, str]:
         html = homepage_html
-        if not html:
+        # An integrated crawl already schedules the homepage within its HTTP budget.
+        # Never issue a hidden second page request when it failed or was deferred.
+        if not html and self.ingest is None:
+            if self.can_fetch and not self.can_fetch(self.community_base):
+                return self.sgw_api_base, self.sgw_app_id
             try:
                 resp = self.client.request(self.community_base)
                 html = resp.text()
@@ -105,6 +109,8 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
             "Referer": self.community_base,
         }
         url = self.sgw_api_base + endpoint
+        if self.can_fetch and not self.can_fetch(url):
+            raise ValueError("robots.txt 未允许访问该接口")
 
         def validate(data: dict[str, Any]) -> None:
             if data.get("resultCode") not in (None, 0, "0", ""):
@@ -129,7 +135,9 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
                 if not tid.isascii() or not tid.isdecimal():
                     raise ValueError("SGW 帖子缺少有效 topicId")
 
-        return self.client.get_json(url, method="POST", payload=body, headers=headers, validate=validate)
+        return self.client.get_json(
+            url, method="POST", payload=body, headers=headers, validate=validate, redirect_allowed=self.can_fetch,
+        )
 
     def extra_sitemaps(self) -> list[str]:
         return [f"{self.community_base}forum-sitemap.xml"]
@@ -150,6 +158,7 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
         except CrawlStoppedError:
             raise
         except Exception as exc:
+            self.incomplete = True
             log("WARN", f"[Huawei 适配器] 拉取栏目树失败，将回退到通用爬取: {exc}")
             return 0
 
@@ -279,7 +288,7 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
 
         self.forums = forums
         rows = [row for row in rows if self.policy.allows(row["url"])]
-        store.upsert_urls(rows)
+        self.publish(store, rows)
         on_progress(self.community_base)
         log(
             "SUCCESS",
@@ -345,6 +354,10 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
                     f"adapter:huawei_global_qt{qt}_api",
                 ))
 
+        # The API candidate cap is independent from the HTTP page budget and
+        # from URLs found only via HTML or sitemaps. Only load this set if capped.
+        known = store.adapter_topic_urls() if max_urls else set()
+        self.limit_reached = False
         collected = 0
         failed_pages = 0
         for query, feed_key, label, source in feeds:
@@ -355,8 +368,9 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
                 pause_check()
                 if should_stop():
                     raise CrawlStoppedError("Task stopped")
-                if max_urls and store.count_urls() >= max_urls:
-                    log("INFO", f"[Huawei 适配器] 已达 URL 上限 {max_urls}，停止翻页。")
+                if max_urls and len(known) >= max_urls:
+                    self.limit_reached = True
+                    log("INFO", f"[Huawei 适配器] 已达接口详情 URL 上限 {max_urls}，保留未完成的分页。")
                     return collected
 
                 if page > 1 and store.is_task_done(f"{checkpoint}:p={page}"):
@@ -372,6 +386,7 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
                     raise
                 except Exception as exc:
                     failed_pages += 1
+                    self.incomplete = True
                     log("WARN", f"[Huawei 适配器] {label} 第 {page} 页失败，保留待补抓：{exc}")
                     page += 1
                     continue
@@ -386,7 +401,16 @@ class HuaweiCommunityAdapter(BaseSiteAdapter):
                     signature = hashlib.sha256(first_ids.encode()).hexdigest()[:16]
                     checkpoint = f"huawei:{self.site}:{feed_key}:ps={page_size}:total={total}:{signature}"
                 rows = self._topic_rows(topics, forums, str(query.get("forumId", "")), source)
-                written = store.upsert_urls(rows, max_urls=max_urls)
+                if max_urls:
+                    selected = []
+                    for row in rows:
+                        if row["url"] not in known and len(known) >= max_urls:
+                            self.limit_reached = True
+                            continue
+                        known.add(row["url"])
+                        selected.append(row)
+                    rows = selected
+                written = self.publish(store, rows)
                 collected += written
                 if topics and written == len(topics):
                     store.mark_task_done(f"{checkpoint}:p={page}", written)

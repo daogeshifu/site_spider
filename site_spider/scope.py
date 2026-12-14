@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 # Common multi-part public suffixes so we don't require external tldextract.
 MULTI_PART_TLDS = {
@@ -45,6 +45,14 @@ HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,}$", re.IGNORECASE)
 DATE_SEG_RE = re.compile(r"^(19|20)\d{2}([-_/]?(0[1-9]|1[0-2])([-_/]?(0[1-9]|[12]\d|3[01]))?)?$")
 PREFIX_ID_RE = re.compile(r"^([a-zA-Z_]{1,24}[-_])(\d+)(\.[a-z0-9]{1,5})?$")
 NUM_WITH_EXT_RE = re.compile(r"^(\d+)(\.[a-z0-9]{1,5})$", re.IGNORECASE)
+PAGINATION_PATH_RE = re.compile(
+    r"(?:^|/)(?:pages?|paged|pg)[/_-]?\d+(?:\.(?:s?html?|php|aspx?))?/?$", re.IGNORECASE
+)
+PAGINATION_QUERY_KEYS = {
+    "page", "paged", "p", "pg", "pageno", "pagenum", "pagenumber", "pageindex",
+    "currentpage", "offset", "cursor", "nextcursor", "prevcursor", "pagetoken",
+    "page[number]", "page[offset]", "page[after]", "page[before]", "page[cursor]",
+}
 
 STATIC_HINTS = {
     "terms", "privacy", "legal", "about", "about-us", "contact", "contact-us",
@@ -59,6 +67,8 @@ LIST_HINTS = {
     "collection", "collections", "search", "explore", "latest", "recent",
     "popular", "trending", "all",
 }
+TAXONOMY_PATHS = {"category", "categories", "tag", "tags", "collection", "collections"}
+FORUM_INDEX_RE = re.compile(r"^(?:forumid|subforumsid|categoryid)[-_]\d+$", re.I)
 DETAIL_HINTS = {
     "detail", "details", "article", "articles", "post", "posts", "topic",
     "thread", "threads", "item", "items", "product", "products", "p", "dp",
@@ -83,7 +93,9 @@ def is_ip_or_local(host: str) -> bool:
 def extract_registrable_domain(host: str) -> str:
     """Return registrable apex domain (e.g. consumer.huawei.com -> huawei.com)."""
     clean = host.strip().lower().rstrip(".")
-    if ":" in clean and not clean.startswith("["):
+    if clean.startswith("["):
+        clean = clean[1:].split("]", 1)[0]
+    elif clean.count(":") == 1:
         clean = clean.split(":", 1)[0]
     if is_ip_or_local(clean):
         return clean
@@ -143,28 +155,27 @@ def _canonicalize_path_encoding(path: str) -> str:
     return quote(cleaned, safe="/%:@!$&'()*+,;=-._~")
 
 
-def normalize_entry_url(raw_url: str) -> str:
-    """Ensure scheme, clean host, remove fragment."""
+def normalize_entry_url(
+    raw_url: str,
+    *,
+    ignore_query: bool = False,
+    strip_query_params: tuple[str, ...] = (),
+) -> str:
+    """Use the same canonical URL key for seeds and discovered links."""
     text = (raw_url or "").strip()
     if not text:
         raise ValueError("URL 不能为空")
-    if "://" not in text:
+    if text.startswith("//"):
+        text = "https:" + text
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text):
         text = "https://" + text
-    parts = urlsplit(text)
-    scheme = parts.scheme.lower()
+    scheme = urlsplit(text).scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"仅支持 http / https URL，当前协议: {scheme}")
-    if not parts.hostname:
+    url = normalize_url(text, ignore_query=ignore_query, strip_query_params=strip_query_params)
+    if not url:
         raise ValueError(f"无法解析有效域名: {raw_url}")
-    host = parts.hostname.lower()
-    port = parts.port
-    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
-        port = None
-    netloc = _format_netloc(host, port)
-    path = parts.path or "/"
-    path = re.sub(r"/{2,}", "/", path)
-    path = _canonicalize_path_encoding(path)
-    return urlunsplit((scheme, netloc, path, parts.query, ""))
+    return url
 
 
 def normalize_url(
@@ -200,7 +211,9 @@ def normalize_url(
         port = None
     netloc = _format_netloc(host, port)
 
-    path = parts.path or "/"
+    # Decode unreserved escapes before resolving dot segments so that an
+    # encoded ".." cannot be mistaken for a child of the requested directory.
+    path = _canonicalize_path_encoding(parts.path)
     path = re.sub(r"/{2,}", "/", path)
     # Normalize dot segments if any remained
     if "/./" in path or "/../" in path or path.endswith(("/.", "/..")):
@@ -215,7 +228,6 @@ def normalize_url(
                 segs.append(seg)
         trailing = "/" if (path.endswith("/") or path.endswith(("/.", "/.."))) and segs else ""
         path = "/" + "/".join(segs) + trailing
-    path = _canonicalize_path_encoding(path)
 
     query = ""
     if not ignore_query and parts.query:
@@ -226,7 +238,8 @@ def normalize_url(
             if k.lower() not in strip_set
         ]
         if pairs:
-            pairs.sort(key=lambda kv: (kv[0], kv[1]))
+            # Preserve the order of repeated parameters such as ordered filters.
+            pairs.sort(key=lambda kv: kv[0])
             query = urlencode(pairs, doseq=True)
 
     return urlunsplit((scheme, netloc, path, query, ""))
@@ -253,8 +266,13 @@ class ScopePolicy:
         scope: str = "subpath",
         custom_subpath: str = "",
         exclude_extensions: tuple[str, ...] = (),
+        *,
+        ignore_query: bool = False,
+        strip_query_params: tuple[str, ...] = (),
     ) -> "ScopePolicy":
-        normalized = normalize_entry_url(raw_url)
+        normalized = normalize_entry_url(
+            raw_url, ignore_query=ignore_query, strip_query_params=strip_query_params
+        )
         parts = urlsplit(normalized)
         host = (parts.hostname or "").lower()
         netloc = parts.netloc.lower()
@@ -264,7 +282,7 @@ class ScopePolicy:
             scope_clean = "subpath"
 
         if custom_subpath and custom_subpath.strip():
-            prefix = extract_subpath_prefix(custom_subpath.strip())
+            prefix = extract_subpath_prefix(_canonicalize_path_encoding(custom_subpath.strip()))
         else:
             prefix = extract_subpath_prefix(parts.path)
 
@@ -454,6 +472,28 @@ def _generalize_segment(seg: str, idx: int, total: int) -> tuple[str, bool]:
     return seg, False
 
 
+def _is_pagination(path: str, query_pairs: list[tuple[str, str]]) -> bool:
+    if PAGINATION_PATH_RE.search(path):
+        return True
+    for key, value in query_pairs:
+        name = key.lower().replace("_", "").replace("-", "")
+        if name in PAGINATION_QUERY_KEYS:
+            return True
+        # "from" is also common attribution metadata, e.g. ?from=homepage.
+        if name in {"start", "from", "startindex", "firstresult"} and value.isdecimal():
+            return True
+    return False
+
+
+def is_pagination_url(url: str) -> bool:
+    """Recognize pagination in both fresh discoveries and legacy queue rows."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return _is_pagination(parts.path, parse_qsl(parts.query, keep_blank_values=True))
+
+
 def classify_url(
     url: str,
     policy: ScopePolicy,
@@ -477,27 +517,20 @@ def classify_url(
 
     # Build generalized URL template across full path
     full_segments = [s for s in path.split("/") if s]
-    pattern_segs: list[str] = []
-    has_dynamic_seg = False
-    for i, seg in enumerate(full_segments):
-        p_seg, is_dyn = _generalize_segment(seg, i, len(full_segments))
-        pattern_segs.append(p_seg)
-        if is_dyn:
-            has_dynamic_seg = True
+    pattern_segs = [_generalize_segment(seg, i, len(full_segments))[0] for i, seg in enumerate(full_segments)]
 
     trailing = "/" if path.endswith("/") and pattern_segs else ""
     base_pattern = f"{parts.scheme}://{parts.netloc}/" + "/".join(pattern_segs) + trailing
-    if query:
-        q_keys = sorted({k for k, _ in parse_qsl(query, keep_blank_values=True)})
+    query_pairs = parse_qsl(query, keep_blank_values=True) if query else []
+    if query_pairs:
+        q_keys = sorted({k for k, _ in query_pairs})
         if q_keys:
             base_pattern += "?" + "&".join(f"{k}={{val}}" for k in q_keys)
 
     # Collapse dynamic path segments (IDs, UUIDs, slugs, hashes) before labeling L1/L2/L3
     # so thousands of article/topic IDs don't explode the section hierarchy.
-    rel_labels = [
-        _generalize_segment(seg, i, len(segments))[0]
-        for i, seg in enumerate(segments)
-    ]
+    rel_labels = pattern_segs[len(full_segments) - len(segments):]
+    has_dynamic_seg = rel_labels != segments
 
     # Extract L1 / L2 / L3 hierarchy labels
     if policy.scope == "subdomain" and host != policy.entry_host:
@@ -519,30 +552,37 @@ def classify_url(
     low_segs = [s.lower() for s in segments]
     last_low = low_segs[-1] if low_segs else ""
     last_stem = last_low.rsplit(".", 1)[0] if "." in last_low else last_low
-    q_keys_low = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)} if query else set()
-
-    is_pagination = bool(q_keys_low & {"page", "p", "pg", "pageindex", "offset", "cursor"}) or any(
-        re.match(r"^page[-_]?\d+$", s) for s in low_segs
-    )
-
-    if not segments and not query:
+    is_pagination = _is_pagination(path, query_pairs)
+    # Pagination is a navigation surface even under /products/ and /posts/.
+    # Its path often contains numbers that otherwise match detail templates.
+    if is_pagination:
+        page_type = "list"
+    elif not segments and not query:
         page_type = "home"
     elif last_stem in STATIC_HINTS and len(segments) <= 2:
         page_type = "static"
-    elif any(s in DETAIL_HINTS for s in low_segs[:-1]) or (has_dynamic_seg and not is_pagination):
+    elif (
+        last_low in LIST_HINTS
+        or (len(low_segs) >= 2 and low_segs[-2] in TAXONOMY_PATHS and "." not in last_low)
+        or FORUM_INDEX_RE.match(last_low)
+    ):
+        # Numeric category IDs and long collection slugs also lead to listings.
+        page_type = "list"
+    elif any(s in DETAIL_HINTS for s in low_segs[:-1]) or has_dynamic_seg:
         page_type = "detail"
-    elif is_pagination or any(s in LIST_HINTS for s in low_segs):
+    elif any(s in LIST_HINTS for s in low_segs):
         page_type = "list"
     elif len(segments) <= 2 and not has_dynamic_seg:
         page_type = "section"
     else:
         page_type = "detail"
 
-    # Decide if this URL belongs to Phase 1 (main structure) or Phase 2 (detail crawl)
+    # Preserve the page type below the structural depth limit. The caller
+    # still uses in_nav to prioritize links within the structure queue.
     is_structure = (
-        page_type in ("home", "section", "static")
-        or (page_type == "list" and not is_pagination and depth <= structure_max_depth)
-        or (in_nav and depth <= structure_max_depth and page_type != "detail")
+        depth <= structure_max_depth
+        and not is_pagination
+        and page_type in ("home", "section", "static", "list")
     )
 
     return {

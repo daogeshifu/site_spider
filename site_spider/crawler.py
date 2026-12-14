@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
+import re
 import shutil
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from .adapters import BaseSiteAdapter, match_adapter
 from .config import AppConfig
@@ -61,6 +64,8 @@ class SiteCrawler:
             scope=req.scope,
             custom_subpath=req.custom_subpath,
             exclude_extensions=app_config.exclude_extensions,
+            ignore_query=req.ignore_query_params,
+            strip_query_params=app_config.strip_query_params,
         )
         self._cache_mode = req.effective_cache_mode()
         self._detail_per_pattern = req.effective_detail_per_pattern()
@@ -90,6 +95,7 @@ class SiteCrawler:
         self._adapter_name = ""
         self._error_message = ""
         self._started_mono = 0.0
+        self._finished_mono = 0.0
         self._paused_accum_sec = 0.0
         self._pause_started_mono: float | None = None
         self._started_at = ""
@@ -97,7 +103,15 @@ class SiteCrawler:
         self._active_workers = 0
         self._crawled_this_run = 0
         self._detail_pattern_counts: dict[str, int] = {}
-        self._skipped_by_pattern_limit = 0
+        self._sampling = threading.Condition(self._state_lock)
+        self._reserved_patterns: dict[str, int] = {}
+        self._finish_reason = ""
+        self._remaining_sitemaps = 0
+        self._sitemap_limit_reached = False
+        self._adapter_limit_reached = False
+        self._discovery_incomplete = False
+        self._pending_work = 0
+        self._seen_pagination: set[tuple[str, str, bytes]] = set()
         self._exported_files: list[dict[str, Any]] = []
         self._split_domain_dirs: list[str] = []
         self._logs: deque[LogEntry] = deque(maxlen=600)
@@ -108,8 +122,8 @@ class SiteCrawler:
         self._render_unavailable = threading.Event()
         self._render_session = renderer.BrowserSession()
         self._render_asset_cache = AssetCache()
-        self._rendered_urls: set[str] = set()
-        self._incomplete_js_urls: set[str] = set()
+        self._render_results: dict[str, concurrent.futures.Future] = {}
+        self._browser_error = ""
         self._render_agent = Agent(
             app_config.user_agent,
             "站点链接发现",
@@ -131,6 +145,7 @@ class SiteCrawler:
             allow_fake_ip=app_config.effective_simulation_allow_fake_ip,
             pause_check=self._wait_if_paused,
             stop_event=self._stop_event,
+            redirect_guard=self._guard_redirect,
         )
         self._robots_cache = MultiHostRobotsCache(
             user_agent=app_config.user_agent,
@@ -159,7 +174,7 @@ class SiteCrawler:
     def _active_elapsed_seconds(self) -> float:
         if self._started_mono <= 0:
             return 0.0
-        now = time.monotonic()
+        now = self._finished_mono or time.monotonic()
         paused_extra = (now - self._pause_started_mono) if self._pause_started_mono else 0.0
         return max(0.0, now - self._started_mono - self._paused_accum_sec - paused_extra)
 
@@ -170,8 +185,7 @@ class SiteCrawler:
             phase = self._phase
             current_url = self._current_url
             adapter_name = self._adapter_name
-            js_incomplete = len(self._incomplete_js_urls)
-            skipped_pat = max(self._skipped_by_pattern_limit, stats.get("skipped_by_pattern_limit", 0))
+            finish_reason = self._finish_reason
             error_msg = self._error_message
             started_at = self._started_at
             finished_at = self._finished_at
@@ -181,11 +195,14 @@ class SiteCrawler:
             split_dirs = list(self._split_domain_dirs)
 
         pending_total = stats["pending_structure"] + stats["pending_detail"]
-        crawled_total = stats["crawled_pages"] + stats["failed_pages"]
-        if status in ("completed", "stopped"):
-            pct = 100.0 if status == "completed" else round(
-                min(99.0, (crawled_total / max(1, crawled_total + pending_total)) * 100.0), 1
-            )
+        # Cached successes are not work performed in this run.
+        crawled_total = crawled_run
+        requested = stats["requested_urls"]
+        coverage = round(100 * requested / max(1, stats["discovered_urls"]), 2)
+        if status == "completed":
+            pct = 100.0 if finish_reason in ("exhausted", "structure_only", "sitemap_only") else None
+        elif status == "stopped":
+            pct = round(min(99.0, 100 * crawled_total / max(1, crawled_total + pending_total)), 1)
         elif self.req.max_pages > 0:
             denom = min(self.req.max_pages, max(1, crawled_total + pending_total))
             pct = round(min(99.0, (crawled_total / max(1, denom)) * 100.0), 1)
@@ -221,8 +238,19 @@ class SiteCrawler:
             pending_structure=stats["pending_structure"],
             pending_detail=stats["pending_detail"],
             failed_pages=stats["failed_pages"],
-            js_incomplete_pages=js_incomplete,
-            skipped_by_pattern_limit=skipped_pat,
+            js_incomplete_pages=stats["js_incomplete_pages"],
+            skipped_by_pattern_limit=stats["skipped_by_pattern_limit"],
+            unqueued_urls=stats["unqueued_urls"],
+            skipped_robots=stats["skipped_robots"],
+            html_pages=stats["html_pages"],
+            redirect_urls=stats["redirect_urls"],
+            requested_this_run=crawled_run,
+            requested_urls=requested,
+            coverage_pct=coverage,
+            finish_reason=finish_reason,
+            remaining_sitemaps=self._remaining_sitemaps,
+            sitemap_limit_reached=self._sitemap_limit_reached,
+            adapter_limit_reached=self._adapter_limit_reached,
             l1_count=stats["l1_count"],
             l2_count=stats["l2_count"],
             l3_count=stats["l3_count"],
@@ -269,7 +297,7 @@ class SiteCrawler:
         self._thread.start()
 
     def run_blocking(self) -> TaskSnapshot:
-        """Run synchronously (used by CLI mode)."""
+        """Run synchronously and return a snapshot after final export."""
         with self._state_lock:
             self._status = "running"
             self._started_mono = time.monotonic()
@@ -303,7 +331,15 @@ class SiteCrawler:
             time.sleep(0.15)
         if self._stop_event.is_set() or not self._pause_requested.is_set():
             return
-        self.export_snapshot(reason="paused")
+        try:
+            self.export_snapshot(reason="paused")
+        except Exception as exc:
+            self.log("ERROR", f"暂停快照导出失败，仍可继续抓取：{exc}")
+            with self._state_lock:
+                if self._status == "pausing":
+                    self._status = "paused"
+            self._emit_snapshot(force=True)
+            return
         with self._state_lock:
             if self._stop_event.is_set() or not self._pause_requested.is_set():
                 return
@@ -330,12 +366,15 @@ class SiteCrawler:
 
     def stop(self) -> dict[str, Any]:
         with self._state_lock:
+            if self._phase in ("exporting", "done"):
+                return {"ok": False, "status": self._status, "message": "抓取已结束，正在整理结果"}
             if self._status == "stopping":
                 return {"ok": False, "status": "stopping", "message": "任务正在停止并导出，请稍候..."}
             if self._status in ("completed", "stopped", "error", "idle"):
                 return {"ok": False, "status": self._status, "message": "当前任务已结束"}
             self._status = "stopping"
             self._stop_event.set()
+            self._sampling.notify_all()
             self._pause_requested.clear()
             self._resume_event.set()
         self.log("WARN", "⏹ 已收到停止指令，正在安全收尾并导出已抓取数据...")
@@ -357,13 +396,18 @@ class SiteCrawler:
         with self._export_lock:
             stats = self.store.get_stats()
             cur_total = stats["discovered_urls"]
-            with self._state_lock:
-                js_incomplete = len(self._incomplete_js_urls)
-                skipped_pat = max(self._skipped_by_pattern_limit, stats.get("skipped_by_pattern_limit", 0))
             extra_meta = {
-                "js_incomplete_pages": js_incomplete,
+                "finish_reason": self._finish_reason,
+                "requested_this_run": self._crawled_this_run,
+                "remaining_sitemaps": self._remaining_sitemaps,
+                "sitemap_limit_reached": self._sitemap_limit_reached,
+                "adapter_limit_reached": self._adapter_limit_reached,
+                "max_pages": self.req.max_pages,
+                "max_sitemaps": self.req.max_sitemaps,
+                "max_adapter_urls": self.req.max_adapter_urls,
+                "js_incomplete_pages": stats["js_incomplete_pages"],
                 "detail_per_pattern": self._detail_per_pattern,
-                "skipped_by_pattern_limit": skipped_pat,
+                "skipped_by_pattern_limit": stats["skipped_by_pattern_limit"],
                 "task_id": self.task_id,
                 "scope": self.policy.scope,
                 "scope_description": self.policy.description,
@@ -399,6 +443,8 @@ class SiteCrawler:
     def _fetch_robots_text(self, robots_url: str) -> tuple[int, str]:
         self._wait_if_paused()
         resp = self.client.request(robots_url, allow_non_2xx=True)
+        if resp.truncated:
+            return 206, ""
         return resp.status, (resp.text() if 200 <= resp.status < 300 and resp.body else "")
 
     def _can_fetch_robots(self, url: str) -> bool:
@@ -413,27 +459,52 @@ class SiteCrawler:
             return allowed
         except CrawlStoppedError:
             raise
-        except Exception:
-            return True
+        except Exception as exc:
+            self.log("WARN", f"无法确认 robots.txt 权限，暂缓访问 {url}（{exc}）")
+            return False
+
+    def _normalize(self, raw: str, base_url: str | None = None) -> str | None:
+        return normalize_url(raw, base_url, self.req.ignore_query_params, self.app_config.strip_query_params)
+
+    def _guard_redirect(self, current: str, target: str) -> str:
+        # Check the actual redirect target (including its query) before each request.
+        normalized = normalize_url(target)
+        if not normalized:
+            return "无效重定向地址"
+        if not self.policy.allows(normalized):
+            # Permit the initial host's canonical alias only, keeping directory boundaries.
+            tentative = replace(self.policy, accepted_hosts=self.policy.accepted_hosts.copy())
+            if current in self.policy.seed_urls or urlsplit(current).hostname == urlsplit(normalized).hostname:
+                tentative.register_redirect_host(normalized)
+            if not tentative.allows(normalized):
+                return "重定向超出抓取范围"
+        if not self._can_fetch_robots(target):
+            return "robots.txt 未允许访问重定向目标"
+        return ""
 
     def _reserve_detail_pattern_slot(self, pattern: str) -> bool:
-        if self._detail_per_pattern <= 0 or not pattern:
-            return True
-        with self._state_lock:
-            cur = self._detail_pattern_counts.get(pattern, 0)
-            if cur >= self._detail_per_pattern:
-                self._skipped_by_pattern_limit += 1
-                return False
-            self._detail_pattern_counts[pattern] = cur + 1
-            return True
+        # Pending attempts must not permanently consume slots when a request fails.
+        with self._sampling:
+            while True:
+                if self._stop_event.is_set():
+                    raise CrawlStoppedError("Task stopped")
+                done = self._detail_pattern_counts.get(pattern, 0)
+                if done >= self._detail_per_pattern:
+                    return False
+                active = self._reserved_patterns.get(pattern, 0)
+                if done + active < self._detail_per_pattern:
+                    self._reserved_patterns[pattern] = active + 1
+                    return True
+                self._sampling.wait(timeout=0.3)
 
-    def _release_detail_pattern_slot(self, pattern: str) -> None:
-        if self._detail_per_pattern <= 0 or not pattern:
-            return
-        with self._state_lock:
-            cur = self._detail_pattern_counts.get(pattern, 0)
-            if cur > 0:
-                self._detail_pattern_counts[pattern] = cur - 1
+    def _finish_sample(self, pattern: str, success: bool) -> None:
+        with self._sampling:
+            self._reserved_patterns[pattern] -= 1
+            count = self._detail_pattern_counts.get(pattern, 0) + int(success)
+            self._detail_pattern_counts[pattern] = count
+            self._sampling.notify_all()
+        if success and count >= self._detail_per_pattern:
+            self.store.skip_pending_pattern(pattern)
 
     def _should_render_js(
         self,
@@ -457,360 +528,276 @@ class SiteCrawler:
             return True
         return static_in_scope_links < 3
 
-    def _record_and_enqueue(
-        self,
-        url: str,
-        depth: int,
-        parent_url: str,
-        anchor_text: str,
-        in_nav: bool,
-        source: str,
-        lastmod: str = "",
-        force_phase: str | None = None,
-        enqueue: bool = True,
+    def _candidate(
+        self, url: str, depth: int, source: str, *, parent_url: str = "",
+        anchor_text: str = "", in_nav: bool = False, lastmod: str = "",
     ) -> dict[str, Any]:
-        info = classify_url(
-            url=url,
-            policy=self.policy,
-            depth=depth,
-            in_nav=in_nav,
-            structure_max_depth=self.req.structure_max_depth,
-        )
-        phase = force_phase or ("structure" if info["is_structure"] else "detail")
-        if depth == 0:
-            phase = "structure"
-            prio = 0
-        elif phase == "structure":
-            prio = 10 if in_nav else (15 if info["page_type"] in ("home", "section") else 25)
-        else:
-            prio = 45 if info["page_type"] == "list" else 60
+        info = classify_url(url, self.policy, depth, in_nav, self.req.structure_max_depth)
+        if source == "pagination":
+            info.update(is_pagination=True, page_type="list", is_structure=False)
+        structure = info.pop("is_structure")
+        phase = "structure" if depth == 0 or structure else "detail"
+        return dict(info, url=url, depth=depth, phase=phase, source=source,
+                    parent_url=parent_url, anchor_text=anchor_text, in_nav=in_nav, lastmod=lastmod)
 
-        row = {
-            "url": url,
-            "host": info["host"],
-            "path": info["path"],
-            "depth": depth,
-            "phase": phase,
-            "page_type": info["page_type"],
-            "l1": info["l1"],
-            "l2": info["l2"],
-            "l3": info["l3"],
-            "url_pattern": info["url_pattern"],
-            "anchor_text": anchor_text,
-            "parent_url": parent_url,
-            "lastmod": lastmod,
-            "source": source,
-        }
-        self.store.upsert_urls([row])
-        if enqueue and depth <= self.req.max_depth:
-            self.store.enqueue_many(
-                [
-                    {
-                        "url": url,
-                        "depth": depth,
-                        "priority": prio,
-                        "phase": phase,
-                        "parent_url": parent_url,
-                        "anchor_text": anchor_text,
-                        "url_pattern": info["url_pattern"],
-                    }
-                ]
-            )
-        return row
-
-    def _discover_rendered_links(self, response: HttpResponse) -> list[ExtractedLink]:
-        with self._render_slots:
-            self._wait_if_paused()
-            if self._render_unavailable.is_set():
-                with self._state_lock:
-                    self._incomplete_js_urls.add(response.url)
-                return []
-            cfg = self.app_config
-            with (
-                network.use_options(
-                    allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
-                    http_proxy=cfg.http_proxy,
-                    https_proxy=cfg.https_proxy,
-                ),
-                renderer.use_session(self._render_session),
-            ):
-                result = renderer.capture(
-                    response.url,
-                    self._render_agent,
-                    self._render_robots,
-                    self.req.timeout,
-                    discovery=PageDiscovery(response, asset_cache=self._render_asset_cache),
-                )
-            self._wait_if_paused()
-            if result["status"] != "passed":
-                with self._state_lock:
-                    self._incomplete_js_urls.add(response.url)
-            if result["status"] == "skipped":
-                if not self._render_unavailable.is_set():
-                    self._render_unavailable.set()
-                    self.log("WARN", f"JS 链接发现不可用，本次继续静态抓取。{result['reason']}")
-            elif result["status"] == "failed":
-                self.log("WARN", f"JS 链接发现未完成 ({response.url})：{result['reason']}")
-            elif result["status"] == "warning":
-                self.log("WARN", f"JS 链接发现不完整 ({response.url})：{result['reason']}。")
-            links = []
-            for row in result.get("links", []):
-                if not isinstance(row, dict) or not isinstance(row.get("href"), str):
+    def _ingest_candidates(self, rows: list[dict[str, Any]]) -> int:
+        """Record candidates even when a budget or the requested mode prevents fetching."""
+        accepted, queue = [], []
+        for row in rows:
+            if row["source"].startswith("adapter:"):
+                url = self._normalize(row["url"])
+                if not url or not self.policy.allows(url):
                     continue
-                source = row.get("source")
-                if source in ("rendered_link", "card_navigation") and len(row["href"]) <= 8192:
-                    links.append(
-                        ExtractedLink(
-                            row["href"],
-                            str(row.get("anchor_text", ""))[:160],
-                            in_nav=bool(row.get("in_nav")),
-                            source=source,
-                        )
-                    )
-            return links
+                row["url"] = url
+            depth = row["depth"]
+            if depth > self.req.structure_max_depth:
+                row["phase"] = "detail"
+            accepted.append(row)
+            if depth > self.req.max_depth:
+                row["skip_reason"] = "depth_limit"
+                continue
+            if row["phase"] != "structure" and self.req.crawl_mode != "two_phase":
+                row["skip_reason"] = "mode"
+                continue
+            if depth == 0:
+                priority = 0
+            elif row["phase"] == "structure":
+                priority = 10 if row.get("in_nav") else 15
+            elif row.get("is_pagination") or row["page_type"] in ("list", "section", "forum", "gallery", "subforum"):
+                priority = 30
+            else:
+                priority = 60 if row["source"] != "sitemap" else 65
+            queue.append(dict(row, priority=priority))
+        written = self.store.upsert_urls(accepted)
+        if queue:
+            self.store.enqueue_many(queue)
+        return written
 
-    def _fetch_and_process_item(self, item: dict[str, Any], phase_mode: str) -> str:
-        url = item["url"]
-        depth = item["depth"]
-        parent_url = item["parent_url"]
-        anchor_text = item["anchor_text"]
-        item_phase = item["phase"]
-
-        # Enforce per-URL-pattern sampling cap for detail pages in two_phase mode
-        detail_pattern = ""
-        reserved_slot = False
-        if item_phase != "structure" and self._detail_per_pattern > 0:
-            detail_pattern = item.get("url_pattern") or classify_url(
-                url=url,
-                policy=self.policy,
-                depth=depth,
-                in_nav=False,
-                structure_max_depth=self.req.structure_max_depth,
-            )["url_pattern"]
-            if not self._reserve_detail_pattern_slot(detail_pattern):
-                self.store.mark_queue_status(url, "skipped_pattern_limit")
-                self._emit_snapshot()
-                return ""
-            reserved_slot = True
-
-        if not self._can_fetch_robots(url):
-            if reserved_slot:
-                self._release_detail_pattern_slot(detail_pattern)
-            self.store.mark_queue_status(url, "skipped")
-            return ""
-
+    def _capture_rendered_page(self, response: HttpResponse) -> dict[str, Any]:
+        """One capture per final URL, including concurrent redirect aliases."""
         with self._state_lock:
-            self._current_url = url
-        self._emit_snapshot()
-
+            existing = self._render_results.get(response.url)
+            if existing is None:
+                future = concurrent.futures.Future()
+                self._render_results[response.url] = future
+        if existing is not None:
+            return existing.result()
         try:
-            resp = self.client.request(url, allow_non_2xx=True, skip_binary_body=True)
-        except CrawlStoppedError:
-            if reserved_slot:
-                self._release_detail_pattern_slot(detail_pattern)
-            self.store.mark_queue_status(url, "pending")
+            with self._render_slots:
+                self._wait_if_paused()
+                if self._render_unavailable.is_set():
+                    result = {"status": "skipped", "reason": self._browser_error}
+                else:
+                    cfg = self.app_config
+                    with (
+                        network.use_options(
+                            allow_fake_ip=cfg.effective_simulation_allow_fake_ip,
+                            http_proxy=cfg.http_proxy,
+                            https_proxy=cfg.https_proxy,
+                        ),
+                        renderer.use_session(self._render_session),
+                    ):
+                        result = renderer.capture(
+                            response.url, self._render_agent, self._render_robots, self.req.timeout,
+                            discovery=PageDiscovery(response, asset_cache=self._render_asset_cache),
+                        )
+            self._wait_if_paused()
+        except CrawlStoppedError as exc:
+            future.set_exception(exc)
             raise
         except Exception as exc:
-            if reserved_slot:
-                self._release_detail_pattern_slot(detail_pattern)
-            self.store.upsert_urls(
-                [
-                    {
-                        "url": url,
-                        "host": (urlsplit(url).hostname or "").lower(),
-                        "path": urlsplit(url).path or "/",
-                        "depth": depth,
-                        "phase": item_phase,
-                        "is_crawled": -1,
-                        "error_msg": str(exc)[:300],
-                        "crawled_at": utc_now_iso(),
-                        "source": "crawl_error",
-                    }
-                ]
-            )
-            self.store.mark_queue_status(url, "failed")
+            # A renderer failure must never discard links from the original HTML.
+            result = {"status": "failed", "reason": str(exc)[:500]}
+        status, reason = result.get("status"), result.get("reason", "")
+        if status == "skipped":
             with self._state_lock:
-                self._crawled_this_run += 1
-            self._emit_snapshot()
+                first_warning = not self._render_unavailable.is_set()
+                self._browser_error = reason
+                self._render_unavailable.set()
+            if first_warning:
+                self.log("WARN", f"JS 链接发现不可用，本次继续静态抓取。{reason}")
+        elif status != "passed":
+            self.log("WARN", f"JS 链接发现未完成 ({response.url})：{reason}")
+        # Retain only compact evidence for aliases, not a copy of every page's links.
+        future.set_result({key: result[key] for key in ("status", "reason", "rendered_content") if key in result})
+        return result
+
+    def _parse_document(
+        self, item: dict[str, Any], resp: HttpResponse, final_url: str, phase_mode: str, row: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        html = resp.text()
+        parsed = parse_html_page(html, final_url, discover_components=self.req.discover_js_links)
+        if parsed.page_type_hint and not item.get("is_pagination") and item["depth"] > 0:
+            row["page_type"] = parsed.page_type_hint
+        row.update(title=parsed.best_title, canonical_url=parsed.canonical_url, content_hash=parsed.content_hash)
+        row["extra_json"] = {"seo": {
+            "h1": parsed.h1,
+            "description": parsed.description,
+            "meta_robots": parsed.meta_robots,
+            "hreflang": parsed.hreflang,
+            "schema_types": parsed.schema_types,
+        }}
+        links: dict[str, ExtractedLink] = {}
+
+        def add(link: ExtractedLink) -> None:
+            target = self._normalize(link.href, parsed.base_href)
+            if target and self.policy.allows(target):
+                if target not in links or link.source == "pagination":
+                    links[target] = link
+
+        for link in parsed.links:
+            add(link)
+        # Repeated menu links and a self-link say little about whether the page has loaded.
+        meaningful = sum(url != final_url and not link.in_nav and not link.in_footer for url, link in links.items())
+        retry_js = item.get("retry_js") and self._js_render_mode in ("auto", "all")
+        list_page = self._js_render_mode == "auto" and row["page_type"] == "list"
+        if parsed.has_javascript and (retry_js or list_page or self._should_render_js(parsed, item["phase"], meaningful)):
+            result = self._capture_rendered_page(resp)
+            evidence = result.get("rendered_content") or {}
+            row.update(
+                js_status=result.get("status", "failed"),
+                js_error=str(result.get("reason", ""))[:500],
+                rendered_title=evidence.get("title", ""),
+                rendered_canonical=evidence.get("canonical", ""),
+                rendered_h1=evidence.get("h1", ""),
+                rendered_body_length=evidence.get("body_text_length", 0),
+            )
+            for candidate in result.get("links", []):
+                if not isinstance(candidate, dict):
+                    continue
+                href, source = candidate.get("href"), candidate.get("source")
+                if source in ("rendered_link", "card_navigation", "pagination") and isinstance(href, str) and len(href) <= 8192:
+                    add(ExtractedLink(href, str(candidate.get("anchor_text", ""))[:160],
+                                      in_nav=bool(candidate.get("in_nav")), source=source))
+        elif not parsed.has_javascript:
+            row["js_status"] = "no_script"
+        elif item.get("retry_js"):
+            row["js_status"] = ""  # Retain unresolved evidence if the new mode excludes this page.
+        else:
+            row["js_status"] = "off" if self._js_render_mode == "off" else "not_needed"
+
+        candidates = []
+        for target, link in links.items():
+            source = link.source or ("nav" if link.in_nav else f"{phase_mode}_crawl")
+            candidate = self._candidate(target, item["depth"] + 1, source, parent_url=final_url,
+                                        anchor_text=link.anchor_text, in_nav=link.in_nav)
+            # Sibling pages in one pagination chain should not exhaust click depth.
+            if item.get("is_pagination") and candidate["is_pagination"] and (
+                source == "pagination" or candidate["url_pattern"] == row["url_pattern"]
+            ):
+                candidate["depth"] = item["depth"]
+            candidates.append(candidate)
+
+        row["outlinks_count"] = len(candidates)
+        if item.get("is_pagination") and any(c["is_pagination"] for c in candidates):
+            # Do not follow an endless "next" series serving the same result set.
+            child_urls = sorted(c["url"] for c in candidates if not c["is_pagination"])
+            digest = hashlib.sha256("\n".join(child_urls).encode()).digest()
+            signature = (row["url_pattern"], parsed.content_hash, digest)
+            with self._state_lock:
+                repeated = signature in self._seen_pagination
+                self._seen_pagination.add(signature)
+            if repeated:
+                # Return to the normal depth limit when the list stops yielding results.
+                for child in candidates:
+                    if child["is_pagination"]:
+                        child["depth"] = item["depth"] + 1
+                self.log("INFO", f"分页内容重复，恢复常规深度限制：{final_url}")
+        for label, sources in (("组件配置", {"component_link"}), ("JS", {"rendered_link", "card_navigation"})):
+            count = sum(c["source"] in sources for c in candidates)
+            if count:
+                self.log("INFO", f"{label} 补充发现 {count} 个范围内链接：{final_url}")
+        return html, candidates
+
+    def _fetch_and_process_item(self, item: dict[str, Any], phase_mode: str) -> str:
+        url, depth, phase = item["url"], item["depth"], item["phase"]
+        if depth > self.req.max_depth or (self.req.crawl_mode != "two_phase" and depth > self.req.structure_max_depth):
+            self.store.mark_queue_status(url, "skipped_depth")
+            return ""
+        info = classify_url(url, self.policy, depth, phase == "structure", self.req.structure_max_depth)
+        if item.get("is_pagination"):
+            info.update(is_pagination=True, page_type="list")
+        page_type = item.get("page_type") or info["page_type"]
+        pattern = item.get("url_pattern") or info["url_pattern"]
+        sample = (self._detail_per_pattern > 0 and phase != "structure" and pattern
+                  and page_type in ("detail", "topic", "other") and not info["is_pagination"]
+                  and not item.get("already_crawled") and not item.get("retry_js"))
+        if sample and not self._reserve_detail_pattern_slot(pattern):
+            self.store.mark_queue_status(url, "skipped_pattern_limit")
             return ""
 
-        final_url = normalize_url(
-            resp.url,
-            ignore_query=self.req.ignore_query_params,
-            strip_query_params=self.app_config.strip_query_params,
-        ) or url
-
-        # Handle entry redirect host aliasing (e.g. example.com -> www.example.com)
-        if depth == 0 and final_url != url:
+        success = False
+        try:
+            self._wait_if_paused()
+            if not self.policy.allows(url):
+                self.store.mark_queue_status(url, "skipped_depth", "out_of_scope")
+                return ""
+            if not self._can_fetch_robots(url):
+                self.store.mark_queue_status(url, "skipped")
+                return ""
             with self._state_lock:
-                self.policy.register_redirect_host(final_url)
-
-        is_html = "html" in resp.content_type.lower() or "xhtml" in resp.content_type.lower() or (
-            resp.content_type == "" and b"<html" in resp.body[:2048].lower()
-        )
-        final_in_scope = self.policy.allows(final_url)
-
-        title = ""
-        canonical_url = ""
-        html_text = ""
-        extracted_links_count = 0
-        url_rows_to_upsert: list[dict[str, Any]] = []
-        queue_items_to_add: list[dict[str, Any]] = []
-        redirect_out_of_scope = (final_url != url) and not final_in_scope
-
-        if 200 <= resp.status < 400 and is_html and resp.body and not redirect_out_of_scope:
-            html_text = resp.text()
-            parsed = parse_html_page(html_text, final_url, discover_components=self.req.discover_js_links)
-            title = parsed.best_title
-            canonical_url = parsed.canonical_url
-
-            # Count in-scope static links to inform smart JS rendering heuristics
-            static_in_scope = 0
-            for link in parsed.links:
-                cand = normalize_url(
-                    link.href,
-                    base_url=parsed.base_href,
-                    ignore_query=self.req.ignore_query_params,
-                    strip_query_params=self.app_config.strip_query_params,
-                )
-                if cand and self.policy.allows(cand):
-                    static_in_scope += 1
-
-            if self._should_render_js(parsed, item_phase, static_in_scope) and final_in_scope:
-                should_render = False
+                self._current_url = url
+            self._emit_snapshot()
+            row = dict(info, url=url, depth=depth, phase=phase, page_type=page_type, url_pattern=pattern,
+                       anchor_text=item.get("anchor_text", ""), parent_url=item.get("parent_url", ""),
+                       source=f"{phase_mode}_crawl", is_crawled=-1)
+            try:
+                resp = self.client.request(url, allow_non_2xx=True, skip_binary_body=True)
+            except CrawlStoppedError:
+                raise
+            except Exception as exc:
+                row.update(source="crawl_error", error_msg=str(exc)[:500], crawled_at=utc_now_iso())
+                self.store.upsert_urls([row])
+                self.store.mark_queue_status(url, "failed")
+                return ""
+            finally:
                 with self._state_lock:
-                    if final_url not in self._rendered_urls:
-                        self._rendered_urls.add(final_url)
-                        should_render = True
-                if should_render:
-                    parsed.links.extend(self._discover_rendered_links(resp))
+                    self._crawled_this_run += 1
 
-            seen_on_page: set[str] = set()
-            next_depth = depth + 1
-
-            for link in parsed.links:
-                norm_link = normalize_url(
-                    link.href,
-                    base_url=parsed.base_href,
-                    ignore_query=self.req.ignore_query_params,
-                    strip_query_params=self.app_config.strip_query_params,
-                )
-                if not norm_link or norm_link in seen_on_page:
-                    continue
-                if not self.policy.allows(norm_link):
-                    continue
-                seen_on_page.add(norm_link)
-                extracted_links_count += 1
-
-                l_info = classify_url(
-                    url=norm_link,
-                    policy=self.policy,
-                    depth=next_depth,
-                    in_nav=link.in_nav,
-                    structure_max_depth=self.req.structure_max_depth,
-                )
-                link_phase = "structure" if l_info["is_structure"] else "detail"
-                if link_phase == "structure":
-                    prio = 10 if link.in_nav else (15 if l_info["page_type"] in ("home", "section") else 25)
-                else:
-                    prio = 45 if l_info["page_type"] == "list" else 60
-
-                url_rows_to_upsert.append(
-                    {
-                        "url": norm_link,
-                        "host": l_info["host"],
-                        "path": l_info["path"],
-                        "depth": next_depth,
-                        "phase": link_phase,
-                        "page_type": l_info["page_type"],
-                        "l1": l_info["l1"],
-                        "l2": l_info["l2"],
-                        "l3": l_info["l3"],
-                        "url_pattern": l_info["url_pattern"],
-                        "anchor_text": link.anchor_text,
-                        "parent_url": final_url,
-                        "source": link.source or ("nav" if link.in_nav else f"{phase_mode}_crawl"),
-                    }
-                )
-
-                should_enqueue = False
-                if link_phase == "structure" and next_depth <= self.req.structure_max_depth:
-                    should_enqueue = True
-                elif next_depth <= self.req.max_depth:
-                    should_enqueue = True
-
-                if should_enqueue:
-                    queue_items_to_add.append(
-                        {
-                            "url": norm_link,
-                            "depth": next_depth,
-                            "priority": prio,
-                            "phase": link_phase,
-                            "parent_url": final_url,
-                            "anchor_text": link.anchor_text,
-                            "url_pattern": l_info["url_pattern"],
-                        }
-                    )
-
-            component_count = sum(row["source"] == "component_link" for row in url_rows_to_upsert)
-            if component_count:
-                self.log("INFO", f"组件配置补充发现 {component_count} 个范围内链接：{final_url}")
-            js_count = sum(row["source"] in ("rendered_link", "card_navigation") for row in url_rows_to_upsert)
-            if js_count:
-                self.log("INFO", f"JS 补充发现 {js_count} 个目录范围内链接：{final_url}")
-
-        is_ok = 200 <= resp.status < 400 and not redirect_out_of_scope
-        if reserved_slot and not is_ok:
-            self._release_detail_pattern_slot(detail_pattern)
-
-        self_info = classify_url(
-            url=url,
-            policy=self.policy,
-            depth=depth,
-            in_nav=(item_phase == "structure"),
-            structure_max_depth=self.req.structure_max_depth,
-        )
-        error_msg = ""
-        if redirect_out_of_scope:
-            error_msg = f"重定向超出抓取范围: {final_url[:220]}"
-        elif not (200 <= resp.status < 400):
-            error_msg = f"HTTP {resp.status}"
-
-        self_row = {
-            "url": url,
-            "host": self_info["host"],
-            "path": self_info["path"],
-            "depth": depth,
-            "phase": item_phase,
-            "page_type": self_info["page_type"],
-            "l1": self_info["l1"],
-            "l2": self_info["l2"],
-            "l3": self_info["l3"],
-            "url_pattern": self_info["url_pattern"],
-            "title": title,
-            "anchor_text": anchor_text,
-            "parent_url": parent_url,
-            "canonical_url": canonical_url,
-            "http_status": resp.status,
-            "content_type": resp.content_type.split(";", 1)[0].strip(),
-            "outlinks_count": extracted_links_count,
-            "source": "structure_crawl" if phase_mode == "structure" else "detail_crawl",
-            "is_crawled": 1 if is_ok else -1,
-            "error_msg": error_msg,
-            "crawled_at": utc_now_iso(),
-        }
-        url_rows_to_upsert.insert(0, self_row)
-        self.store.upsert_urls(url_rows_to_upsert)
-        if queue_items_to_add:
-            self.store.enqueue_many(queue_items_to_add)
-        self.store.mark_queue_status(url, "done")
-
-        with self._state_lock:
-            self._crawled_this_run += 1
-        self._emit_snapshot()
-        return html_text
+            final_url = self._normalize(resp.url) or url
+            if depth == 0 and final_url != url and not resp.redirect_blocked_reason:
+                with self._state_lock:
+                    self.policy.register_redirect_host(final_url)
+            error = resp.redirect_blocked_reason
+            if not error and not self.policy.allows(final_url):
+                error = f"重定向超出抓取范围: {final_url[:220]}"
+            if not error and not 200 <= resp.status < 300:
+                error = f"HTTP {resp.status}"
+            mime = resp.content_type.partition(";")[0].strip().lower()
+            is_html = "html" in mime or (not mime and b"<html" in resp.body[:2048].lower())
+            if not mime and is_html:
+                mime = "text/html"
+            if resp.truncated:
+                error = "响应体超过读取上限，内容不完整"
+            row.update(
+                original_status=resp.redirect_chain[0]["status_code"] if resp.redirect_chain else resp.status,
+                final_url=resp.url,
+                redirect_chain=resp.redirect_chain,
+                http_status=resp.status, content_type=mime, is_crawled=-1 if error else 1,
+                error_msg=error, crawled_at=utc_now_iso(),
+            )
+            html, candidates = "", []
+            if is_html and resp.body and (not error or (resp.truncated and 200 <= resp.status < 300
+                                                        and self.policy.allows(final_url))):
+                html, candidates = self._parse_document(item, resp, final_url, phase_mode, row)
+            self.store.upsert_urls([row])
+            self._ingest_candidates(candidates)
+            retryable = (resp.status in (408, 425, 429) or resp.status >= 500 or resp.truncated
+                         or bool(resp.redirect_blocked_reason))
+            self.store.mark_queue_status(url, "failed" if retryable else "done")
+            success = not error and row["page_type"] in ("detail", "topic", "other")
+            return html
+        except CrawlStoppedError:
+            self.store.mark_queue_status(url, "pending")
+            raise
+        finally:
+            if sample:
+                self._finish_sample(pattern, success)
+            self._emit_snapshot()
 
     def _discover_robots_and_sitemaps(self, extra_sitemaps: list[str] | None = None) -> int:
+        if not self.req.use_sitemap:
+            return 0  # Page and adapter requests check robots independently.
         self._set_phase("sitemap")
         origin = f"{self.policy.scheme}://{self.policy.entry_netloc}"
         robots_url = f"{origin}/robots.txt"
@@ -833,172 +820,112 @@ class SiteCrawler:
         except Exception as exc:
             self.log("WARN", f"读取 robots.txt 跳过 ({exc})")
 
-        if not self.req.use_sitemap:
-            return 0
+        # Finish a capped or interrupted scan before starting a fresh index scan.
+        backlog = self.store.get_meta("pending_sitemaps") if self._cache_mode == "supplement" else None
+        paths = set(re.findall(r"[a-z0-9]+", self.policy.subpath_prefix.lower()))
 
-        for sm in (extra_sitemaps or []):
-            if sm not in sitemap_candidates:
-                sitemap_candidates.insert(0, sm)
-        guessed_fallback_added = False
-        if not sitemap_candidates:
-            guessed_fallback_added = True
-            sitemap_candidates.extend(
-                guess_default_sitemaps(self.policy.entry_url, self.policy.subpath_prefix)
-            )
+        def priority(url: str) -> int:
+            return -len(paths.intersection(re.findall(r"[a-z0-9]+", urlsplit(url).path.lower())))
 
-        visited_sitemaps: set[str] = set()
-        queue_sm: deque[str] = deque(sitemap_candidates)
-        total_urls_added = 0
-        max_sitemaps = 80
-        truncated_by_limit = False
-        # Track consecutive zero-hit external-host child sitemaps so we prune cross-domain indexes quickly.
-        ext_host_zero_hits: dict[str, int] = {}
-        pruned_ext_hosts: set[str] = set()
+        guessed = guess_default_sitemaps(self.policy.entry_url, self.policy.subpath_prefix)
+        visited = set(self.store.get_meta("visited_sitemaps") or []) if backlog else set()
+        queue_sm: deque[str] = deque()
+        scheduled = set(visited)
 
-        while queue_sm or (total_urls_added == 0 and not guessed_fallback_added):
-            if len(visited_sitemaps) >= max_sitemaps:
-                truncated_by_limit = True
-                break
-            if not queue_sm:
-                if total_urls_added == 0 and not guessed_fallback_added:
-                    guessed_fallback_added = True
-                    for cand in guess_default_sitemaps(self.policy.entry_url, self.policy.subpath_prefix):
-                        if cand not in visited_sitemaps:
-                            queue_sm.append(cand)
-                if not queue_sm:
-                    break
-            if self._stop_event.is_set():
-                raise CrawlStoppedError("Task stopped")
-            self._wait_if_paused()
+        def schedule(urls: list[str], base_url: str) -> None:
+            new = []
+            for raw in urls:
+                url = normalize_url(raw, base_url=base_url)
+                if url and url not in scheduled:
+                    scheduled.add(url)
+                    new.append(url)
+            queue_sm.extend(sorted(new, key=priority))
 
-            sm_url = queue_sm.popleft()
-            if sm_url in visited_sitemaps:
-                continue
-            sm_host = (urlsplit(sm_url).hostname or "").lower()
-            is_external_sm = (
-                self.policy.scope != "subdomain"
-                and sm_host
-                and sm_host not in self.policy.accepted_hosts
-            )
-            if is_external_sm and sm_host in pruned_ext_hosts:
-                continue
-            visited_sitemaps.add(sm_url)
-
-            task_key = f"sitemap:{sm_url}"
-            if self.store.is_task_done(task_key):
-                self.log("INFO", f"Sitemap 已完成（断点跳过）: {sm_url}")
-                continue
-
-            with self._state_lock:
-                self._current_url = sm_url
-            self._emit_snapshot()
-
-            try:
-                resp = self.client.request(
-                    sm_url,
-                    headers={"Accept": "application/xml,text/xml,*/*"},
-                    allow_non_2xx=True,
-                )
-            except CrawlStoppedError:
-                raise
-            except Exception as exc:
-                self.log("WARN", f"拉取 Sitemap 失败 ({sm_url}): {exc}")
-                continue
-
-            if resp.status >= 400 or not resp.body:
-                continue
-
-            try:
-                parsed = parse_sitemap_bytes(resp.body, sm_url)
-            except Exception as exc:
-                self.log("WARN", f"解析 Sitemap 跳过 ({sm_url}): {exc}")
-                continue
-
-            if parsed["kind"] == "sitemapindex":
-                sub_list = [urljoin(sm_url, sub) for sub in parsed["sub_sitemaps"]]
-                self.log("INFO", f"发现 Sitemap 索引 {sm_url}，包含 {len(sub_list)} 个子 Sitemap")
-                for sub_url in sub_list:
-                    if sub_url not in visited_sitemaps:
-                        queue_sm.append(sub_url)
-                self.store.mark_task_done(task_key, len(sub_list))
-            else:
-                url_rows: list[dict[str, Any]] = []
-                queue_items: list[dict[str, Any]] = []
-                for entry in parsed["urls"]:
-                    norm = normalize_url(
-                        entry["url"],
-                        ignore_query=self.req.ignore_query_params,
-                        strip_query_params=self.app_config.strip_query_params,
-                    )
-                    if not norm or not self.policy.allows(norm):
-                        continue
-                    info = classify_url(
-                        url=norm,
-                        policy=self.policy,
-                        depth=1,
-                        in_nav=False,
-                        structure_max_depth=self.req.structure_max_depth,
-                    )
-                    phase = "structure" if info["is_structure"] else "detail"
-                    url_rows.append(
-                        {
-                            "url": norm,
-                            "host": info["host"],
-                            "path": info["path"],
-                            "depth": 1 if phase == "structure" else 2,
-                            "phase": phase,
-                            "page_type": info["page_type"],
-                            "l1": info["l1"],
-                            "l2": info["l2"],
-                            "l3": info["l3"],
-                            "url_pattern": info["url_pattern"],
-                            "lastmod": entry.get("lastmod", ""),
-                            "source": "sitemap",
-                        }
-                    )
-                    if phase == "structure" or self.req.crawl_mode == "two_phase":
-                        queue_items.append(
-                            {
-                                "url": norm,
-                                "depth": 1 if phase == "structure" else 2,
-                                "priority": 20 if phase == "structure" else 65,
-                                "phase": phase,
-                                "parent_url": sm_url,
-                                "anchor_text": "",
-                                "url_pattern": info["url_pattern"],
-                            }
-                        )
-
-                if url_rows:
-                    self.store.upsert_urls(url_rows)
-                    if queue_items:
-                        self.store.enqueue_many(queue_items)
-                    total_urls_added += len(url_rows)
-                    self.log("INFO", f"解析 Sitemap {sm_url} -> 符合当前范围 {len(url_rows)} 条 URL")
-                    if is_external_sm:
-                        ext_host_zero_hits[sm_host] = 0
-                elif is_external_sm:
-                    ext_host_zero_hits[sm_host] = ext_host_zero_hits.get(sm_host, 0) + 1
-                    if ext_host_zero_hits[sm_host] >= 2:
-                        pruned_ext_hosts.add(sm_host)
-                        self.log(
-                            "INFO",
-                            f"外域 Sitemap 主机 {sm_host} 连续未命中当前抓取范围，已自动跳过其余子 Sitemap。",
-                        )
-
-                self.store.mark_task_done(task_key, len(url_rows))
-                self._emit_snapshot(force=True)
-
-        if truncated_by_limit and queue_sm:
-            self.log(
-                "WARN",
-                f"已达单次任务最大 Sitemap 拉取上限（{max_sitemaps} 个），跳过剩余 {len(queue_sm)} 个子 Sitemap。",
-            )
-
-        if total_urls_added > 0:
-            self.log("SUCCESS", f"Sitemap 阶段完成：共收集范围内 URL {total_urls_added} 条。")
+        if backlog:
+            schedule(backlog, origin + "/")
+            fallback = bool(self.store.get_meta("sitemap_fallback_pending"))
         else:
-            self.log("INFO", "未发现范围内可用的 Sitemap，将直接基于页面链接抓取主结构与详细 URL。")
+            schedule([*(extra_sitemaps or []), *sitemap_candidates], origin + "/")
+            if self.policy.scope == "subpath":
+                # Probe regional paths too, after any explicitly declared indexes.
+                schedule(guessed[:-2], origin + "/")
+            fallback = True
+        total_urls_added = 0
+        attempts = 0
+        current = ""
+        try:
+            while queue_sm or fallback:
+                if not queue_sm:
+                    fallback = False
+                    if total_urls_added == 0:
+                        schedule(guessed, origin + "/")
+                    if not queue_sm:
+                        break
+                if self.req.max_sitemaps > 0 and attempts >= self.req.max_sitemaps:
+                    self._sitemap_limit_reached = True
+                    break
+                current = ""
+                self._wait_if_paused()
+                current = queue_sm.popleft()
+                self._update_current_url(current)
+                attempts += 1
+                visited.add(current)
+                if not self._can_fetch_robots(current):
+                    self.log("WARN", f"robots.txt 未允许读取 Sitemap，跳过 {current}")
+                    self._discovery_incomplete = True
+                    continue
+                try:
+                    resp = self.client.request(
+                        current, headers={"Accept": "application/xml,text/xml,*/*"},
+                        allow_non_2xx=True, max_bytes=32 * 1024 * 1024, redirect_allowed=self._can_fetch_robots,
+                    )
+                    if resp.redirect_blocked_reason:
+                        raise ValueError(resp.redirect_blocked_reason)
+                    if resp.status in (404, 410) and current in guessed:
+                        continue
+                    if resp.status >= 400 or not resp.body or resp.truncated:
+                        raise ValueError(f"HTTP {resp.status}，响应为空、异常或被截断")
+                    parsed = parse_sitemap_bytes(resp.body, current)
+                except CrawlStoppedError:
+                    raise
+                except Exception as exc:
+                    self.log("WARN", f"读取 Sitemap 失败 ({current})：{exc}")
+                    self._discovery_incomplete = True
+                    continue
+                if parsed["kind"] == "sitemapindex":
+                    schedule(parsed["sub_sitemaps"], resp.url)
+                    self.log("INFO", f"解析 Sitemap 索引 {current}，待处理 {len(queue_sm)} 份。")
+                    continue
+
+                rows = []
+                hits = 0
+                for entry in parsed["urls"]:
+                    url = self._normalize(entry["url"], resp.url)
+                    if url and self.policy.allows(url):
+                        rows.append(self._candidate(url, 1, "sitemap", parent_url=current,
+                                                    lastmod=entry.get("lastmod", "")))
+                    if len(rows) >= 500:
+                        self._wait_if_paused()
+                        hits += self._ingest_candidates(rows)
+                        rows.clear()
+                hits += self._ingest_candidates(rows)
+                total_urls_added += hits
+                self.log("INFO", f"解析 Sitemap {current}，命中范围内 {hits} 条 URL。")
+                self._emit_snapshot()
+        except CrawlStoppedError:
+            if current:
+                visited.discard(current)
+                queue_sm.appendleft(current)
+            raise
+        finally:
+            self._remaining_sitemaps = len(queue_sm)
+            self.store.set_meta("sitemap_fallback_pending", bool(queue_sm and fallback and not total_urls_added))
+            self.store.set_meta("pending_sitemaps", list(queue_sm))
+            self.store.set_meta("visited_sitemaps", sorted(visited) if queue_sm else [])
+
+        if self._sitemap_limit_reached:
+            self.log("WARN", f"本轮已检查 {attempts} 份 Sitemap，剩余 {len(queue_sm)} 份已保存，续抓时优先处理。")
+        self.log("INFO", f"Sitemap 阶段命中 {total_urls_added} 条地址，重复项按 URL 合并。")
         return total_urls_added
 
     def _drain_phase(self, phase_filter: str | None, phase_name: str, max_pages_cap: int) -> None:
@@ -1033,7 +960,10 @@ class SiteCrawler:
                         if _hit_page_limit():
                             cond.notify_all()
                             return
-                        batch = self.store.pop_next_batch(phase_filter, batch_size=1)
+                        batch = self.store.pop_next_batch(
+                            phase_filter, batch_size=1,
+                            defer_refresh=bool(phase_filter and self._pending_work and self.req.crawl_mode == "two_phase"),
+                        )
                         if batch:
                             item = batch[0]
                             in_flight += 1
@@ -1053,6 +983,7 @@ class SiteCrawler:
                 except CrawlStoppedError:
                     return
                 except Exception as exc:
+                    self._discovery_incomplete = True
                     self.log("WARN", f"处理页面异常 ({item['url']}): {exc}")
                     self.store.mark_queue_status(item["url"], "failed")
                 finally:
@@ -1070,218 +1001,273 @@ class SiteCrawler:
                 except CrawlStoppedError:
                     pass
                 except Exception as exc:
-                    self.log("ERROR", f"工作线程异常: {exc}")
+                    raise RuntimeError(f"工作线程异常: {exc}") from exc
+        self._wait_if_paused()
 
     # ---------------- Main Crawl Pipeline ----------------
 
     def _run(self) -> None:
-        stopped_by_user = False
         try:
-            self._set_phase("init")
-            self.log("STAGE", f"启动抓取任务：{self.policy.entry_url}")
-            self.log("INFO", f"抓取范围：{self.policy.description}")
-            self.log("INFO", f"输出目录：{self.output_dir}")
-            if self.req.crawl_mode == "two_phase" and self._detail_per_pattern > 0:
-                self.log("INFO", f"详情页抽样上限：每种泛化 URL 模板最多抓取 {self._detail_per_pattern} 条详情页。")
-
-            if self._cache_mode == "supplement" and self.policy.scope == "subpath" and (
-                not self.store.get_meta("entry_url") or self.store.get_meta("refresh_legacy_snapshot")
-            ):
-                imported = self.store.import_legacy_subpath(self.app_config.output_dir, self.policy)
-                if imported:
-                    self.log("INFO", f"从旧域名缓存恢复了 {self.policy.subpath_prefix} 范围的 {imported} 条 URL。")
-            self.store.set_meta("refresh_legacy_snapshot", False)
-            if self._cache_mode == "clear":
-                self.log("WARN", "正在清空本任务的缓存与旧报表...")
-                self.store.clear_all()
-                self._cached_before_urls = 0
-                split_dir = self.output_dir / "subdomains"
-                if split_dir.is_dir() and not split_dir.is_symlink():
-                    shutil.rmtree(split_dir)
-                for old_file in list(self.output_dir.iterdir()):
-                    if old_file.is_file() and (
-                        old_file.name in ("urls.txt", "urls.csv", "summary.csv", "summary.json", "structure_tree.json")
-                        or old_file.name.endswith("summary.xlsx")
-                    ):
-                        try:
-                            old_file.unlink()
-                        except Exception:
-                            pass
-            else:
-                self._cached_before_urls = self.store.get_stats()["discovered_urls"]
-                if self._cached_before_urls > 0:
-                    prep = self.store.prepare_supplement(
-                        seed_urls=self.policy.seed_urls,
-                        retry_failed=True,
-                        refresh_structure=True,
-                    )
-                    self.log(
-                        "STAGE",
-                        f"已选择「基于缓存补充抓取」：命中历史缓存 {self._cached_before_urls} 条 URL"
-                        f"（恢复在途 {prep['recovered_in_progress']}、重试失败 {prep['retried_failed']}、"
-                        f"重扫主结构入口 {prep['refreshed_structure']}），已缓存详细页自动跳过，完成后生成新汇总表 {self._xlsx_filename}。",
-                    )
-                else:
-                    self.store.reset_in_progress_to_pending()
-                    self.log("INFO", f"本任务从空缓存开始抓取，报告将保存为 {self._xlsx_filename}。")
-
-            # Restore already-crawled per-pattern detail counts (matters for supplement/resume)
-            with self._state_lock:
-                self._detail_pattern_counts = self.store.count_crawled_details_by_pattern()
-
-            self.store.set_meta("entry_url", self.policy.entry_url)
-            self.store.set_meta("scope", self.policy.scope)
-            self.store.set_meta("scope_description", self.policy.description)
-            self.store.set_meta("domain_dir_name", self.output_dir.name)
-            self.store.set_meta("cache_mode", self._cache_mode)
-            self.store.set_meta("request", self.req.to_dict())
-
-            # Optional Site Adapter detection via registry
-            adapter: BaseSiteAdapter | None = None
-            if self.req.enable_site_adapters:
-                adapter = match_adapter(self.policy, self.client)
-                if adapter is not None:
-                    with self._state_lock:
-                        self._adapter_name = adapter.name
-                    if self._cache_mode == "supplement":
-                        adapter.on_prepare_supplement(self.store)
-                    self.log(
-                        "STAGE",
-                        f"已自动匹配站点适配器 [{adapter.display_name or adapter.name}]，将结合官方接口与通用引擎补全结构与详情。",
-                    )
-
-            # Seed entry URLs into structure phase
-            for seed in self.policy.seed_urls:
-                self._record_and_enqueue(
-                    url=seed,
-                    depth=0,
-                    parent_url="",
-                    anchor_text="入口页",
-                    in_nav=True,
-                    source="seed",
-                    force_phase="structure",
-                    enqueue=True,
-                )
-
-            # Probe entry page once (handles canonical redirects & captures homepage HTML for adapters)
-            homepage_html = ""
-            if self._crawled_this_run == 0 and (self.req.max_pages == 0 or self._crawled_this_run < self.req.max_pages):
-                seed_batch = self.store.pop_next_batch("structure", batch_size=1)
-                if seed_batch:
-                    with self._state_lock:
-                        self._active_workers += 1
-                    try:
-                        homepage_html = self._fetch_and_process_item(seed_batch[0], phase_mode="structure")
-                    finally:
-                        with self._state_lock:
-                            self._active_workers = max(0, self._active_workers - 1)
-
-            # Phase 0.5: Robots & Sitemap discovery
-            extra_sitemaps = adapter.extra_sitemaps() if adapter is not None else []
-            self._discover_robots_and_sitemaps(extra_sitemaps=extra_sitemaps)
-
-            # Phase 1: Main Structure Crawl (先爬主结构)
-            self._set_phase("structure")
-            self.log(
-                "STAGE",
-                f"阶段一：开始抓取站点主结构（导航、一级/二级/三级栏目，最大主结构深度={self.req.structure_max_depth}）...",
-            )
-            if adapter is not None:
-                adapter.collect_structure(
-                    store=self.store,
-                    log=self.log,
-                    on_progress=lambda u: self._update_current_url(u),
-                    homepage_html=homepage_html,
-                )
-
-            if self.req.crawl_mode == "structure_only":
-                structure_cap = self.req.max_pages
-            elif self.req.max_pages > 0:
-                structure_cap = min(self.req.max_pages, max(50, int(self.req.max_pages * 0.45)))
-            else:
-                structure_cap = 0
-
-            self._drain_phase(phase_filter="structure", phase_name="structure", max_pages_cap=structure_cap)
-
-            st_after_p1 = self.store.get_stats()
-            self.log(
-                "SUCCESS",
-                f"主结构抓取完成：发现一级栏目 {st_after_p1['l1_count']} 个、"
-                f"二级栏目 {st_after_p1['l2_count']} 个、三级栏目 {st_after_p1['l3_count']} 个，"
-                f"结构页 {st_after_p1['structure_urls']} 条，待抓详细队列 {st_after_p1['pending_detail']} 条。",
-            )
-            self.export_snapshot(reason="after_structure")
-
-            # Phase 2: Deep Detail Crawl under Main Structure (顺着爬主结构下的详细 URL)
-            if self.req.crawl_mode == "two_phase" and not self._stop_event.is_set():
-                self._set_phase("detail")
-                pat_desc = f"，每模板抽样={self._detail_per_pattern}" if self._detail_per_pattern > 0 else "，每模板不限"
-                self.log(
-                    "STAGE",
-                    f"阶段二：开始顺着主结构递归抓取详细 URL（最大深度={self.req.max_depth}，最大页数={self.req.max_pages or '不限'}{pat_desc}）...",
-                )
-                if adapter is not None:
-                    adapter.collect_details(
-                        store=self.store,
-                        max_urls=self.req.max_pages,
-                        log=self.log,
-                        on_progress=lambda u: self._update_current_url(u),
-                        pause_check=self._wait_if_paused,
-                        should_stop=self._stop_event.is_set,
-                    )
-                if not self._stop_event.is_set():
-                    self._drain_phase(
-                        phase_filter=None,
-                        phase_name="detail",
-                        max_pages_cap=self.req.max_pages,
-                    )
-            else:
-                self.log("INFO", f"当前模式为 {self.req.crawl_mode}，跳过阶段二深度页面抓取。")
-
+            self._crawl()
         except CrawlStoppedError:
-            stopped_by_user = True
-            self.log("WARN", "任务已按指令中止，正在整理并导出截至目前的全部结果...")
+            self._stop_event.set()
+            self.log("WARN", "任务已按指令中止，正在整理并导出已抓取结果。")
         except Exception as exc:
-            with self._state_lock:
-                self._status = "error"
-                self._error_message = str(exc)
-            self.log("ERROR", f"抓取任务发生未预期错误: {exc}")
-            self._emit_snapshot(force=True)
+            self._fail_task(exc, "error")
             return
         finally:
             self._render_session.close()
             self.client.close()
+            self._render_results.clear()
+            self._seen_pagination.clear()
 
-        # Phase 3: Final Export to Single-Domain Folder
-        self._set_phase("exporting")
-        self.store.reset_in_progress_to_pending()
-        res = self.export_snapshot(reason="stopped" if stopped_by_user else "completed")
-        st_final = self.store.get_stats()
+        try:
+            self._finalize()
+        except Exception as exc:
+            self._fail_task(exc, "export_error")
 
+    def _fail_task(self, exc: Exception, reason: str) -> None:
         with self._state_lock:
+            self._status = "error"
+            self._finished_mono = time.monotonic()
             self._finished_at = utc_now_iso()
-            self._phase = "done"
-            self._status = "stopped" if stopped_by_user else "completed"
-            skipped_pat = max(self._skipped_by_pattern_limit, st_final.get("skipped_by_pattern_limit", 0))
+            self._finish_reason = reason
+            self._error_message = str(exc)
+        self.log("ERROR", f"任务失败（{reason}）：{exc}")
+        try:
+            self.store.reset_in_progress_to_pending()
+            self.store.set_meta("last_status", "error")
+            self.store.set_meta("last_finished_at", self._finished_at)
+            self.store.set_meta("finish_reason", reason)
+            self._emit_snapshot(force=True)
+        except Exception as recovery_error:
+            self.log("ERROR", f"保存失败状态时出错：{recovery_error}")
 
-        self.store.set_meta("last_status", self._status)
-        self.store.set_meta("last_finished_at", self._finished_at)
+    def _crawl(self) -> None:
+        self._set_phase("init")
+        self.log("STAGE", f"启动抓取任务：{self.policy.entry_url}")
+        self.log("INFO", f"抓取范围：{self.policy.description}")
+        self.log("INFO", f"输出目录：{self.output_dir}")
+        if self.req.crawl_mode == "two_phase" and self._detail_per_pattern > 0:
+            self.log("INFO", f"详情页抽样上限：每种泛化 URL 模板最多抓取 {self._detail_per_pattern} 条详情页。")
 
-        split_note = ""
-        if res.get("split_domain_dirs"):
-            split_note = f"；并已按单域名拆分导出 {len(res['split_domain_dirs'])} 个独立子域文件夹"
-        added_note = (
-            f"（缓存原有 {self._cached_before_urls}，本次补充 +{max(0, st_final['discovered_urls'] - self._cached_before_urls)}）"
-            if self._cache_mode == "supplement" and self._cached_before_urls > 0
-            else ""
+        if self._cache_mode == "supplement" and self.policy.scope == "subpath" and (
+            not self.store.get_meta("entry_url") or self.store.get_meta("refresh_legacy_snapshot")
+        ):
+            imported = self.store.import_legacy_subpath(self.app_config.output_dir, self.policy)
+            if imported:
+                self.log("INFO", f"从旧域名缓存恢复了 {self.policy.subpath_prefix} 范围的 {imported} 条 URL。")
+        self.store.set_meta("refresh_legacy_snapshot", False)
+        if self._cache_mode == "clear":
+            self.log("WARN", "正在清空本任务的缓存与旧报表...")
+            self.store.clear_all()
+            self.store.set_meta("pending_sitemaps", [])
+            self.store.set_meta("visited_sitemaps", [])
+            self._cached_before_urls = 0
+            split_dir = self.output_dir / "subdomains"
+            if split_dir.is_dir() and not split_dir.is_symlink():
+                shutil.rmtree(split_dir)
+            for old_file in list(self.output_dir.iterdir()):
+                if old_file.is_file() and (
+                    old_file.name in ("urls.txt", "urls.csv", "summary.csv", "summary.json", "structure_tree.json")
+                    or old_file.name.endswith("summary.xlsx")
+                ):
+                    try:
+                        old_file.unlink()
+                    except Exception:
+                        pass
+        else:
+            self._cached_before_urls = self.store.get_stats()["discovered_urls"]
+            if self._cached_before_urls > 0:
+                prep = self.store.prepare_supplement(
+                    seed_urls=self.policy.seed_urls,
+                    retry_failed=True,
+                    refresh_structure=True,
+                    max_depth=self.req.max_depth,
+                    retry_js=self._js_render_mode != "off",
+                    retry_js_details=self._js_render_mode in ("auto", "all"),
+                    rerender_all=self._js_render_mode == "all",
+                    include_details=self.req.crawl_mode == "two_phase",
+                    structure_max_depth=self.req.structure_max_depth,
+                )
+                self._pending_work = prep["pending_work"]
+                self.log(
+                    "STAGE",
+                    f"已选择「基于缓存补充抓取」：命中历史缓存 {self._cached_before_urls} 条 URL"
+                    f"（恢复在途 {prep['recovered_in_progress']}、重试失败 {prep['retried_failed']}、"
+                    f"补渲染 {prep['retried_js']}、回填队列 {prep['backfilled']}、刷新入口 {prep['refreshed_structure']}）。",
+                )
+            else:
+                self.store.reset_in_progress_to_pending()
+                self.log("INFO", f"本任务从空缓存开始抓取，报告将保存为 {self._xlsx_filename}。")
+
+        # Restore already-crawled per-pattern detail counts (matters for supplement/resume)
+        with self._state_lock:
+            self._detail_pattern_counts = self.store.count_crawled_details_by_pattern()
+
+        self.store.set_meta("entry_url", self.policy.entry_url)
+        self.store.set_meta("scope", self.policy.scope)
+        self.store.set_meta("scope_description", self.policy.description)
+        self.store.set_meta("domain_dir_name", self.output_dir.name)
+        self.store.set_meta("cache_mode", self._cache_mode)
+        self.store.set_meta("request", self.req.to_dict())
+        self.store.set_meta("last_status", "running")
+        self.store.set_meta("finish_reason", "")
+
+        # Optional Site Adapter detection via registry
+        adapter: BaseSiteAdapter | None = None
+        if self.req.enable_site_adapters:
+            adapter = match_adapter(self.policy, self.client)
+            if adapter is not None:
+                with self._state_lock:
+                    self._adapter_name = adapter.name
+                adapter.ingest = self._ingest_candidates
+                adapter.can_fetch = self._can_fetch_robots
+                if self._cache_mode == "supplement":
+                    adapter.on_prepare_supplement(self.store)
+                self.log(
+                    "STAGE",
+                    f"已自动匹配站点适配器 [{adapter.display_name or adapter.name}]，将结合官方接口与通用引擎补全结构与详情。",
+                )
+
+        seeds = self.policy.seed_urls
+        self._ingest_candidates([self._candidate(seed, 0, "seed", anchor_text="入口页", in_nav=True)
+                                 for seed in seeds])
+        # When the entire budget is one request, an already visited seed must
+        # not prevent the remaining queue from advancing on every supplement.
+        homepage_html = ""
+        if not (self._pending_work and self.req.max_pages == 1):
+            seed = self.store.pop_seed(seeds[0])
+            if seed:
+                with self._state_lock:
+                    self._active_workers += 1
+                try:
+                    homepage_html = self._fetch_and_process_item(seed, phase_mode="structure")
+                finally:
+                    with self._state_lock:
+                        self._active_workers -= 1
+        self._wait_if_paused()
+
+        # Phase 0.5: Robots & Sitemap discovery
+        extra_sitemaps = adapter.extra_sitemaps() if adapter is not None else []
+        self._discover_robots_and_sitemaps(extra_sitemaps=extra_sitemaps)
+
+        # Phase 1: Main Structure Crawl (先爬主结构)
+        self._set_phase("structure")
+        self.log(
+            "STAGE",
+            f"阶段一：开始抓取站点主结构（导航、一级/二级/三级栏目，最大主结构深度={self.req.structure_max_depth}）...",
         )
-        pat_note = f"，按模板抽样跳过 {skipped_pat} 条冗余详情页" if skipped_pat > 0 else ""
-        xlsx_note = f"，Excel 报告：{res['xlsx_filename']}" if res.get("xlsx_filename") else ""
+        if adapter is not None:
+            adapter.collect_structure(
+                store=self.store,
+                log=self.log,
+                on_progress=lambda u: self._update_current_url(u),
+                homepage_html=homepage_html,
+            )
+
+        structure_cap = self.req.max_pages
+        if structure_cap > 0 and self.req.crawl_mode == "two_phase":
+            structure_cap = max(1, int(structure_cap * 0.45))
+
+        self._drain_phase(phase_filter="structure", phase_name="structure", max_pages_cap=structure_cap)
+
+        st_after_p1 = self.store.get_stats()
         self.log(
             "SUCCESS",
-            f"全部导出完成！共去重 URL {st_final['discovered_urls']} 条{added_note}"
-            f"（主结构 {st_final['structure_urls']} / 详细 {st_final['detail_urls']}）{pat_note}，"
-            f"输出目录：{self.output_dir}{xlsx_note}{split_note}",
+            f"主结构抓取完成：发现一级栏目 {st_after_p1['l1_count']} 个、"
+            f"二级栏目 {st_after_p1['l2_count']} 个、三级栏目 {st_after_p1['l3_count']} 个，"
+            f"结构页 {st_after_p1['structure_urls']} 条，待抓详细队列 {st_after_p1['pending_detail']} 条。",
+        )
+        if self.req.crawl_mode == "two_phase":
+            self.export_snapshot(reason="after_structure")
+            self._wait_if_paused()
+
+        # Phase 2: Deep Detail Crawl under Main Structure (顺着爬主结构下的详细 URL)
+        if self.req.crawl_mode == "two_phase" and not self._stop_event.is_set():
+            self._set_phase("detail")
+            pat_desc = f"，每模板抽样={self._detail_per_pattern}" if self._detail_per_pattern > 0 else "，每模板不限"
+            self.log(
+                "STAGE",
+                f"阶段二：开始顺着主结构递归抓取详细 URL（最大深度={self.req.max_depth}，最大页数={self.req.max_pages or '不限'}{pat_desc}）...",
+            )
+            if adapter is not None:
+                adapter.collect_details(
+                    store=self.store,
+                    max_urls=self.req.max_adapter_urls,
+                    log=self.log,
+                    on_progress=lambda u: self._update_current_url(u),
+                    pause_check=self._wait_if_paused,
+                    should_stop=self._stop_event.is_set,
+                )
+                self._adapter_limit_reached = adapter.limit_reached
+            if self._detail_per_pattern:
+                for pattern, count in self._detail_pattern_counts.items():
+                    if count >= self._detail_per_pattern:
+                        self.store.skip_pending_pattern(pattern)
+            if self.req.max_pages > 1 and st_after_p1["pending_structure"]:
+                # Reserve some of a finite budget for lists and detail pages,
+                # then let both queues use any leftover slots.
+                self._drain_phase("detail", "detail", max(2, int(self.req.max_pages * 0.8)))
+            if not self._stop_event.is_set():
+                self._drain_phase(
+                    phase_filter=None,
+                    phase_name="detail",
+                    max_pages_cap=self.req.max_pages,
+                )
+        else:
+            self.log("INFO", f"当前模式为 {self.req.crawl_mode}，跳过阶段二深度页面抓取。")
+
+        if adapter is not None and adapter.incomplete:
+            self._discovery_incomplete = True
+
+    def _completion_reason(self, stats: dict[str, Any]) -> str:
+        if self._stop_event.is_set():
+            return "stopped"
+        if self.req.max_pages and self._crawled_this_run >= self.req.max_pages and (
+            stats["pending_structure"] or stats["pending_detail"]
+        ):
+            return "page_limit"
+        if self._sitemap_limit_reached:
+            return "sitemap_limit"
+        if self._adapter_limit_reached:
+            return "adapter_limit"
+        if (self._discovery_incomplete or stats["js_incomplete_pages"] or stats["failed_pages"]
+                or stats["pending_structure"] or stats["pending_detail"] or stats["skipped_robots"]):
+            return "partial"
+        if self.req.crawl_mode != "two_phase":
+            return self.req.crawl_mode
+        if stats["unqueued_urls"] or stats["skipped_by_pattern_limit"]:
+            return "partial"
+        return "exhausted"
+
+    def _finalize(self) -> None:
+        self._set_phase("exporting")
+        self.store.reset_in_progress_to_pending()
+        stats = self.store.get_stats()
+        self._finish_reason = self._completion_reason(stats)
+        status = "stopped" if self._finish_reason == "stopped" else "completed"
+        for key, value in {
+            "finish_reason": self._finish_reason,
+            "requested_this_run": self._crawled_this_run,
+            "adapter_limit_reached": self._adapter_limit_reached,
+            "sitemap_limit_reached": self._sitemap_limit_reached,
+        }.items():
+            self.store.set_meta(key, value)
+        self.export_snapshot(reason=status)
+        finished_at = utc_now_iso()
+        self.store.set_meta("last_status", status)
+        self.store.set_meta("last_finished_at", finished_at)
+        with self._state_lock:
+            self._finished_mono = time.monotonic()
+            self._finished_at = finished_at
+            self._phase = "done"
+            self._status = status
+        self.log(
+            "SUCCESS" if self._finish_reason == "exhausted" else "INFO",
+            f"已导出（{self._finish_reason}）。发现 {stats['discovered_urls']} 条，"
+            f"本轮访问 {self._crawled_this_run} 页，累计成功 HTML {stats['html_pages']} 页，"
+            f"模板抽样跳过 {stats['skipped_by_pattern_limit']} 条，未入队 {stats['unqueued_urls']} 条。",
         )
         self._emit_snapshot(force=True)
 
@@ -1290,9 +1276,11 @@ class SiteCrawler:
             self._current_url = url
         self._emit_snapshot()
 
-    def wait_finished(self, timeout: float | None = None) -> None:
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
+    def wait_finished(self, timeout: float | None = None) -> bool:
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
 
     def close(self) -> None:
         try:

@@ -447,6 +447,8 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     scope=scope,
                     custom_subpath=custom_subpath,
                     exclude_extensions=self.server.app_config.exclude_extensions,
+                    ignore_query=bool(body.get("ignore_query_params", self.server.app_config.ignore_query_params)),
+                    strip_query_params=self.server.app_config.strip_query_params,
                 )
                 preview = policy.preview_dict()
                 preview["output_root"] = str(self.server.app_config.output_dir)
@@ -506,6 +508,8 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                     max_depth=max(1, min(15, int(body.get("max_depth", cfg.default_max_depth)))),
                     max_pages=max(0, int(body.get("max_pages", cfg.default_max_pages))),
                     detail_per_pattern=detail_per_pattern,
+                    max_sitemaps=max(0, int(body.get("max_sitemaps", cfg.default_max_sitemaps))),
+                    max_adapter_urls=max(0, int(body.get("max_adapter_urls", cfg.default_max_adapter_urls))),
                     workers=max(1, min(32, int(body.get("workers", cfg.default_workers)))),
                     delay=delay_val,
                     timeout=max(3, min(120, int(body.get("timeout", cfg.default_timeout)))),
