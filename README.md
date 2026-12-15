@@ -82,8 +82,6 @@ python3 -m pip install -r requirements.txt
 python3 run.py --open
 ```
 
-> 兼容提示：旧版 `./desploy.sh` 命令仍保留并自动转发至 `./deploy.sh`。
-
 启动后访问 **`http://127.0.0.1:8765/`** 即可在界面输入目标 URL、预览匹配规则与输出路径，并实时监控抓取过程。
 
 ### 3. API 接入与在线调试
@@ -148,6 +146,17 @@ python3 -m playwright install chromium
 原始 HTTP 抓取仅需 Python 标准库。渲染运行时不可用时，结果页会显示原因并保留原始抓取证据。
 
 ### 服务部署管理 (`deploy.sh`)
+
+#### 线上更新
+
+在服务器项目根目录按现有部署方式选择一行执行。以下命令假设线上使用 `main` 分支，更新前请先将代码推送到远程仓库。
+
+| 部署方式 | 拉取代码、更新并检查状态 |
+| :--- | :--- |
+| Docker Compose | `./deploy.sh docker deploy main && ./deploy.sh docker status` |
+| 宿主机 Python 进程 | `./deploy.sh deploy main && ./deploy.sh status` |
+
+`deploy` 会执行 `git pull --ff-only`。单独执行 `restart` 默认只使用服务器已有的代码。更新后确认健康检查为 `OK`。
 
 #### Docker 线上部署（推荐）
 
@@ -260,7 +269,7 @@ CLI 使用 `--cache-mode new` 新建任务，使用 `--cache-dir <任务目录�
 ```text
 site_spider/
 ├── run.py                      # 统一启动入口（Web 工作台 & CLI，支持优雅停机）
-├── deploy.sh                   # 宿主机与 Docker 双模式部署脚本（desploy.sh 保留兼容转发）
+├── deploy.sh                   # 宿主机与 Docker 双模式部署脚本
 ├── Dockerfile                  # 生产镜像构建文件（非 root 用户 + /healthz 健康检查）
 ├── docker-compose.yml          # Docker Compose 服务编排、卷挂载与健康检查
 ├── pyproject.toml              # 项目元数据与 Ruff Lint 规范

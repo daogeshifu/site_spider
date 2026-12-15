@@ -29,7 +29,6 @@ legacy/
 README.md
 pyproject.toml
 deploy.sh
-desploy.sh
 Dockerfile
 docker-compose.yml
 .dockerignore
