@@ -3,37 +3,33 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Site Spider · 站点抓取工作台</title>
+  <title>站点爬取 · Site Spider</title>
+  <link rel="icon" href="/static/brand.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div class="page-width topbar-inner">
-      <a class="brand" href="#workspace">
-        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#topology-star-3"></use></svg></span>
-        Site Spider
-      </a>
-      <nav class="top-navigation" aria-label="工作台导航">
-        <a href="#crawl-config">抓取配置</a>
-        <a href="#liveResultSection">抓取结果</a>
-        <a href="/crawler-test">爬虫模拟</a>
-      </nav>
-      <div class="history-picker">
-        <label for="domainHistorySelect">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#history"></use></svg>
-          <span>历史记录</span>
-        </label>
-        <select id="domainHistorySelect"><option value="">选择历史任务</option></select>
-      </div>
+      $navigation
     </div>
   </header>
 
   <main class="page-width workspace" id="workspace">
-    <div class="page-heading">
-      <h1>站点抓取工作台</h1>
-      <p>从 Sitemap 和站内链接发现页面，按栏目查看 URL 与抓取报告。</p>
-    </div>
+    <header class="page-heading">
+      <div>
+        <h1>站点爬取</h1>
+        <p>从 Sitemap 和站内链接发现页面，生成站点结构树和抓取报告。</p>
+      </div>
+      <div class="workspace-actions">
+        <label class="history-picker">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#history"/></svg>
+          <select id="domainHistorySelect" aria-label="选择历史任务"><option value="">历史任务</option></select>
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"/></svg>
+        </label>
+        <a class="btn btn-secondary" href="#liveResultSection">查看结果<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-down"/></svg></a>
+      </div>
+    </header>
     <div id="toastBanner" class="toast hidden" role="status"></div>
     <div id="authBanner" class="auth-banner hidden" role="region" aria-label="访问令牌认证">
       <div class="auth-banner-text">
@@ -41,7 +37,7 @@
         <span>请输入环境变量 <code>APP_AUTH_TOKEN</code> 对应的访问令牌以继续操作。</span>
       </div>
       <div class="auth-banner-form">
-        <input id="authTokenInput" type="password" placeholder="输入访问令牌" autocomplete="off">
+        <input id="authTokenInput" type="password" aria-label="访问令牌" placeholder="输入访问令牌" autocomplete="off">
         <button id="btnAuthLogin" class="btn btn-primary btn-sm" type="button">验证并登录</button>
       </div>
     </div>
@@ -72,23 +68,23 @@
             <div class="scope-grid">
               <label class="choice scope-card" data-scope="root">
                 <input type="radio" name="crawlScope" value="root">
-                <span class="choice-title">根目录</span>
-                <span class="choice-desc">当前主机全站</span>
+                <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#globe"/></svg>根目录</span>
+                <span class="choice-desc">当前域名全站</span>
               </label>
               <label class="choice scope-card" data-scope="subdomain">
                 <input type="radio" name="crawlScope" value="subdomain">
-                <span class="choice-title">跨子域名</span>
-                <span class="choice-desc">含下属子域名</span>
+                <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#branch"/></svg>跨子域名</span>
+                <span class="choice-desc">主域及子域名</span>
               </label>
               <label class="choice scope-card selected" data-scope="subpath">
                 <input type="radio" name="crawlScope" value="subpath" checked>
-                <span class="choice-title">子目录</span>
-                <span class="choice-desc">仅抓指定路径</span>
+                <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"/></svg>子目录</span>
+                <span class="choice-desc">仅限指定路径</span>
               </label>
             </div>
             <div id="customSubpathWrap" class="subpath-field">
               <label for="customSubpath">路径前缀 <small>可选</small></label>
-              <input id="customSubpath" type="text" placeholder="根据目标网址自动填充，可手动修改" autocomplete="off" spellcheck="false">
+              <input id="customSubpath" type="text" placeholder="自动提取网址路径，可修改" autocomplete="off" spellcheck="false">
             </div>
             <details id="urlMetaStrip" class="scope-preview hidden">
               <summary><svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg>查看匹配规则 <code id="metaHost">—</code></summary>
@@ -110,15 +106,15 @@
             <div class="scope-grid">
               <label class="choice">
                 <input type="radio" name="cacheMode" value="supplement" checked>
-                <span class="choice-title">续抓</span><span class="choice-desc">从本范围的缓存继续</span>
+                <span class="choice-title">续抓</span><span class="choice-desc">沿用已有缓存</span>
               </label>
               <label class="choice">
                 <input type="radio" name="cacheMode" value="clear">
-                <span class="choice-title">清空重抓</span><span class="choice-desc">清空本任务后重新抓取</span>
+                <span class="choice-title">清空重抓</span><span class="choice-desc">清除当前缓存</span>
               </label>
               <label class="choice">
                 <input type="radio" name="cacheMode" value="new">
-                <span class="choice-title">新建任务</span><span class="choice-desc">另存一份独立结果</span>
+                <span class="choice-title">新建任务</span><span class="choice-desc">单独保存结果</span>
               </label>
             </div>
             <div id="cacheStatus" class="scope-preview" role="status"></div>
@@ -173,7 +169,7 @@
         </details>
         <div id="outputFolderPreview" class="output-folder">
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"></use></svg>
-          <span>报告路径</span><code id="outputFolderPath">output/&lt;独立任务目录&gt;/</code>
+          <span>报告路径</span><code id="outputFolderPath">输入网址后显示保存路径</code>
         </div>
       </section>
 
@@ -189,12 +185,10 @@
             </div>
           </div>
           <div class="progress-reading">
-            <div class="phase-info">
-              <span id="phaseLabelText">等待抓取任务</span>
-              <span id="phaseContextText"></span>
-            </div>
-            <div class="progress-value"><span>执行进度</span><strong id="progressPctText">0%</strong></div>
+            <div class="progress-value"><strong id="progressPctText">0%</strong></div>
+            <span id="phaseLabelText">等待抓取任务</span>
           </div>
+          <p id="phaseContextText"></p>
           <div id="progressTrack" class="progress-track" role="progressbar" aria-label="任务执行进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="progressFill" class="progress-fill"></div>
           </div>
@@ -214,15 +208,15 @@
         </div>
         <div class="kpi-grid">
           <div class="kpi kpi-key">
-            <span>已发现 URL</span><strong id="kpiDiscovered">0</strong>
+            <span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"/></svg>已发现 URL</span><strong id="kpiDiscovered">0</strong>
             <small id="kpiCoverage" title="累计请求过的 URL 数占已发现 URL 数的比例，包含请求失败的地址" hidden></small>
             <small id="kpiSitemapSub">Sitemap 0</small>
           </div>
-          <div class="kpi kpi-key"><span>成功抓取 URL</span><strong id="kpiCrawled">0</strong><small id="kpiFailedSub">失败 0</small></div>
-          <div class="kpi"><span>主结构 URL</span><strong id="kpiStructure">0</strong><small id="kpiLevelsSub">L1 0 · L2 0 · L3 0</small></div>
-          <div class="kpi"><span>详情页 URL</span><strong id="kpiDetail">0</strong><small id="kpiHostsSub">域名 0</small></div>
-          <div class="kpi"><span>待抓队列</span><strong id="kpiPending">0</strong><small id="kpiPendingSub">结构 0 · 详情 0</small></div>
-          <div class="kpi"><span>抓取速度</span><strong id="kpiSpeed">0/s</strong><small id="kpiElapsedSub">耗时 0.0s</small></div>
+          <div class="kpi kpi-key"><span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#check-circle"/></svg>成功抓取 URL</span><strong id="kpiCrawled">0</strong><small id="kpiFailedSub">失败 0</small></div>
+          <div class="kpi"><span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#sitemap"/></svg>主结构 URL</span><strong id="kpiStructure">0</strong><small id="kpiLevelsSub">L1 0 · L2 0 · L3 0</small></div>
+          <div class="kpi"><span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#page"/></svg>详情页 URL</span><strong id="kpiDetail">0</strong><small id="kpiHostsSub">域名 0</small></div>
+          <div class="kpi"><span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#queue"/></svg>待抓队列</span><strong id="kpiPending">0</strong><small id="kpiPendingSub">结构 0 · 详情 0</small></div>
+          <div class="kpi"><span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#speed"/></svg>抓取速度</span><strong id="kpiSpeed">0.0/s</strong><small id="kpiElapsedSub">耗时 0.0s</small></div>
         </div>
         <div id="crawlBreakdown" class="crawl-breakdown hidden" role="group" aria-label="按状态查看 URL 明细">
           <button type="button" data-crawl-filter="unqueued">未入队 <strong id="countUnqueued">0</strong></button>
@@ -245,6 +239,7 @@
         </div>
         <div class="live-controls">
           <label class="check-label"><input id="autoRefreshResults" type="checkbox" checked>自动刷新</label>
+          <a class="btn btn-ghost btn-sm" href="#crawl-config"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-up"/></svg>返回配置</a>
           <button id="btnManualRefresh" class="btn btn-secondary btn-sm" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#reload"></use></svg>手动刷新</button>
         </div>
       </div>
@@ -276,7 +271,7 @@
       </div>
 
       <div class="tab-panel active" id="tab-tree" role="tabpanel" aria-labelledby="view-tree">
-        <div class="panel-toolbar">
+        <div class="panel-toolbar tree-toolbar">
           <span class="panel-hint">展开栏目查看下级结构，点击「查看明细」筛选 URL。</span>
           <div class="action-group">
             <button id="btnExpandAll" class="btn btn-secondary btn-sm" type="button">全部展开</button>

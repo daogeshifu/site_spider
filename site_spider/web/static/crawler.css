@@ -13,7 +13,7 @@
 .catalog-totals dt { color: #c0d8cb; font-size: 12px; }
 .catalog-totals dd { margin-top: 3px; font: 600 26px/1.2 var(--mono); letter-spacing: -.06em; }
 .catalog-layout { display: grid; grid-template-columns: minmax(176px, 212px) minmax(0, 1fr); align-items: start; gap: 18px; }
-.catalog-rail { position: sticky; top: 80px; }
+.catalog-rail { position: sticky; top: calc(var(--bar-height) + 16px); }
 .rail-card { padding: 17px 11px 0; }
 .rail-card h2 { padding-inline: 10px; color: var(--muted); font-size: 12px; }
 .group-filters { display: grid; gap: 3px; margin: 11px 0 14px; }

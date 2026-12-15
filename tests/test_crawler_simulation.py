@@ -8,6 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
+from xml.etree.ElementTree import fromstring
 
 from site_spider.config import AppConfig
 from site_spider.simulation import network
@@ -49,8 +50,31 @@ def call_route(path, payload=None):
 
 
 class TestCrawlerSimulation(unittest.TestCase):
+    def test_shared_navigation(self):
+        for path, current in (
+            ("/", "站点爬取"), ("/index.html", "站点爬取"),
+            ("/crawler-test", "爬虫模拟"), ("/crawler-test/openai", "爬虫模拟"),
+            ("/api-doc", "API 文档"), ("/api-doc/", "API 文档"),
+        ):
+            with self.subTest(path=path):
+                status, page = call_route(path)
+                self.assertEqual(status, 200)
+                nav = fromstring(page[page.index("<nav "):page.index("</nav>") + len("</nav>")])
+                links = [("".join(a.itertext()).strip(), a) for a in nav.findall("a")]
+                home = "#workspace" if current == "站点爬取" else "/"
+                self.assertEqual([(label, a.get("href")) for label, a in links], [
+                    ("站点审计", "http://101.33.118.104:8023/"), ("站点爬取", home),
+                    ("爬虫模拟", "/crawler-test"), ("API 文档", "/api-doc"),
+                ])
+                self.assertEqual([label for label, a in links if a.get("aria-current") == "page"], [current])
+                audit = links[0][1]
+                self.assertEqual(audit.get("target"), "_blank")
+                self.assertIn("noopener", audit.get("rel", "").split())
+                if current == "站点爬取":
+                    for anchor in ("workspace", "crawl-config", "liveResultSection"):
+                        self.assertIn(f'id="{anchor}"', page)
+
     def test_menu_catalog_and_all_profile_routes(self):
-        self.assertIn('href="/crawler-test"', call_route("/")[1])
         status, catalog = call_route("/crawler-test?url=https%3A%2F%2Fexample.org%2F")
         self.assertEqual(status, 200)
         self.assertEqual(catalog.count('class="platform-link"'), len(BY_ID))

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API 文档 · Site Spider</title>
+  <meta name="description" content="Site Spider 开发文档，在线调试站点爬取、任务进度查询、报告下载和单页爬虫模拟。">
+  <link rel="icon" href="/static/brand.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/api-doc.css">
+  <script defer src="/static/api-doc.js"></script>
+</head>
+<body class="docs">
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+    <symbol id="key" viewBox="0 0 24 24"><path d="M10 13a6 6 0 1 1 3 3l-2 2H8v3H3v-5z"/><path d="M16 8h.01"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="out" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-10 10m0-9H4v15h15v-6"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="page-width topbar-inner">
+      $navigation
+      <div class="tools">
+        <a class="spec-link" href="/openapi.json" target="_blank" rel="noopener">OpenAPI 规范<svg class="icon line" aria-hidden="true"><use href="#out"/></svg></a>
+        <button class="btn btn-secondary" data-auth><svg class="icon line" aria-hidden="true"><use href="#key"/></svg><span id="token-label">设置 Token</span></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="page-width docs-layout">
+    <button class="btn btn-secondary" id="menu" aria-controls="sidebar" aria-expanded="false">
+      <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"/></svg>文档目录<span id="current"></span>
+      <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"/></svg>
+    </button>
+    <aside id="sidebar">
+      <label class="search-box"><svg class="icon line" aria-hidden="true"><use href="#search"/></svg>
+        <input id="filter" type="search" autocomplete="off" aria-label="搜索接口名称或路径" placeholder="搜索接口名称或路径">
+      </label>
+      <nav id="sections" aria-label="文档目录">
+        <div><h2>接入指南</h2>
+          <a href="#quickstart" aria-current="location">快速开始</a>
+          <a href="#authentication">访问认证</a>
+          <a href="#errors">错误处理</a>
+        </div>
+      </nav>
+      <p id="no-matches" hidden>没有匹配的接口，请更换关键词。</p>
+      <a class="spec-link" href="/openapi.json" target="_blank" rel="noopener">OpenAPI 规范<svg class="icon line" aria-hidden="true"><use href="#out"/></svg></a>
+    </aside>
+
+    <main id="docs-main" tabindex="-1">
+      <p id="load-error" role="alert" hidden>接口定义加载失败。请<a href="/api-doc">重新加载文档</a>，或检查 <a href="/openapi.json">OpenAPI 规范</a>。</p>
+      <noscript>请启用 JavaScript 以查看所有参数并调试接口，也可以直接查看 <a href="/openapi.json">OpenAPI 规范</a>。</noscript>
+      <div id="guide">
+        <section id="quickstart">
+          <h1>Site Spider API</h1>
+          <p class="lead">批量发现站点 URL、跟踪抓取进度，或模拟搜索引擎与 AI 爬虫访问单个页面。</p>
+          <dl class="facts">
+            <div><dt>基础地址</dt><dd><code id="base-url">/api</code><button type="button" class="copy" data-copy="base-url" aria-label="复制基础地址"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#files"/></svg></button></dd></div>
+            <div><dt>数据格式</dt><dd>JSON</dd></div>
+            <div><dt>访问认证</dt><dd><a href="#authentication">API Token</a></dd></div>
+          </dl>
+          <h2>快速开始</h2>
+          <div class="switch" aria-label="选择调用场景">
+            <button data-flow="startTask" aria-pressed="true">站点爬取</button>
+            <button data-flow="simulate" aria-pressed="false">爬虫模拟</button>
+          </div>
+          <div class="intro-grid">
+            <div>
+              <ol id="crawl-steps">
+                <li><a href="#startTask">创建爬取任务</a><p>提交入口网址和抓取范围，保存 <code>task.task_id</code> 和 <code>task.domain_dir_name</code>。</p></li>
+                <li><a href="#taskStatus">跟踪异步进度</a><p>每隔 2 秒查询一次任务状态，也可订阅 <a href="#taskStream">SSE 事件流</a>。以 <code>task.status</code> 判断是否结束。</p></li>
+                <li><a href="#taskUrls">获取 URL 与报告</a><p>分页读取 URL，或根据<a href="#domainOverview">历史任务概览</a>中的文件名<a href="#download">下载报告</a>。</p></li>
+              </ol>
+              <ol id="simulation-steps" hidden>
+                <li><a href="#platforms">选择平台和爬虫标识</a><p>从 <code>/api/crawler/platforms</code> 获取可选的 <code>platform</code> 和 <code>agent</code>。</p></li>
+                <li><a href="#simulate">模拟访问单个页面</a><p>提交公开网址，同步等待结果。谷歌、百度和必应可传 <code>agent=both</code> 做双端对比。</p></li>
+                <li><strong>核对实际抓取结果</strong><p>单端查看 <code>result.spider.status</code> 和 robots 规则。双端查看 <code>result.variants</code> 与 <code>result.comparison</code>。</p></li>
+              </ol>
+              <a id="try" class="btn btn-primary" href="#startTask"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#player-play"/></svg><span>调试站点爬取</span></a>
+            </div>
+            <div class="code-box">
+              <div class="code-head"><span>cURL</span><span id="mode-label">异步任务</span><button class="copy" data-copy="quick-code">复制</button></div>
+              <pre id="quick-code">POST /api/tasks/start
+{ "url": "https://example.com/", "max_pages": 10 }
+
+POST /api/crawler/test
+{ "url": "https://example.com/", "platform": "openai" }</pre>
+            </div>
+          </div>
+        </section>
+        <section id="authentication">
+          <h2>访问认证</h2>
+          <p>服务配置了 <code>APP_AUTH_TOKEN</code> 时，请使用以下任一请求头。未开启认证时可省略。<a href="#health">健康检查</a>无需令牌。</p>
+          <pre class="light-code">X-API-Token: YOUR_API_TOKEN
+Authorization: Bearer YOUR_API_TOKEN</pre>
+          <p><button class="inline" data-auth>设置调试 Token</button> 后，在线请求会自动携带 <code>X-API-Token</code>。令牌仅保留在当前页面，复制的命令使用占位符。留空时可沿用工作台登录状态。</p>
+        </section>
+        <section id="errors">
+          <h2>错误处理</h2>
+          <p>先检查 HTTP 状态和 <code>ok</code>，再读取 <code>error</code> 或 <code>message</code>。暂停、恢复和停止任务时，即使 HTTP 为 200，也可能返回 <code>ok: false</code>。</p>
+          <dl class="reference">
+            <div><dt>400</dt><dd>检查网址、抓取范围、缓存目录和爬虫标识是否匹配。</dd></div>
+            <div><dt>401</dt><dd>缺少令牌或令牌无效。请重新<button class="inline" data-auth>设置 Token</button>。</dd></div>
+            <div><dt>404</dt><dd>任务、目录或文件不存在。服务重启后请从<a href="#domains">历史任务列表</a>读取已保存的数据。</dd></div>
+            <div><dt>409</dt><dd>任务并发数达到上限，或目录正在使用。请先查询<a href="#activeTask">最近任务</a>。</dd></div>
+            <div><dt>429</dt><dd>爬虫模拟并发已满，请降低请求频率，稍后重试。</dd></div>
+            <div><dt>500</dt><dd>服务处理失败。检查返回的错误信息和服务日志。</dd></div>
+          </dl>
+        </section>
+      </div>
+
+      <article id="endpoint" hidden>
+        <div class="breadcrumbs"><a href="#quickstart">API 文档</a> / <span id="group"></span></div>
+        <h1 id="title"></h1>
+        <div class="route"><span id="method"></span><code id="path"></code><button class="copy" data-copy="path" aria-label="复制接口路径"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#files"/></svg></button></div>
+        <p id="description"></p>
+        <div class="detail-grid">
+          <section id="reference">
+            <h2>请求参数</h2>
+            <p id="params-note"></p>
+            <dl class="reference" id="params"></dl>
+            <h2>返回说明</h2>
+            <p id="returns"></p>
+            <div id="example-box">
+              <div class="example-head"><strong>响应示例</strong><small>部分字段</small><button class="copy" data-copy="example">复制</button></div>
+              <pre id="example" class="light-code"></pre>
+            </div>
+            <a class="text-link" href="#errors">查看错误处理</a>
+          </section>
+          <section id="console">
+            <form id="request">
+              <div class="row"><h2>在线调试</h2><button class="inline" id="reset" type="button">重置参数</button></div>
+              <div id="inputs" class="fields"></div>
+              <details id="options">
+                <summary><svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"/></svg>更多参数</summary>
+                <div id="extra" class="fields"></div>
+              </details>
+              <p id="form-note"></p>
+              <div class="actions">
+                <button id="send" type="submit" class="btn btn-primary"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#player-play"/></svg><span>发送请求</span></button>
+                <button type="button" id="cancel" class="btn btn-secondary" hidden>取消等待</button>
+                <button type="button" class="inline" data-auth>设置 Token</button>
+              </div>
+            </form>
+            <div class="code-box">
+              <div class="code-head">
+                <button id="request-tab" aria-pressed="true">cURL</button>
+                <button id="response-tab" aria-pressed="false" disabled>实际响应</button>
+                <button id="copy-output" class="copy" data-copy="curl">复制</button>
+              </div>
+              <pre id="curl"></pre>
+              <div id="response" hidden>
+                <p id="status" role="status"></p>
+                <pre id="output" tabindex="0"></pre>
+              </div>
+            </div>
+            <div id="next" hidden></div>
+          </section>
+        </div>
+      </article>
+    </main>
+  </div>
+  <dialog id="auth" aria-labelledby="auth-title">
+    <form method="dialog">
+      <h2 id="auth-title">调试令牌</h2>
+      <p>仅用于本页的同源 API 请求。页面刷新后需重新填写，未启用认证时可留空。</p>
+      <label for="token">X-API-Token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="输入 APP_AUTH_TOKEN 的值">
+      <div class="actions"><button value="clear" class="inline" type="button" id="clear">清除</button><button class="btn btn-secondary" type="button" id="dismiss">取消</button><button class="btn btn-primary" value="apply">应用</button></div>
+    </form>
+  </dialog>
+  <div id="notice" class="toast" role="status" hidden></div>
+</body>
+</html>

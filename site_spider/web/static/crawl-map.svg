@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 100" fill="none">
+  <defs>
+    <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r=".85" fill="#94dace" opacity=".25"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".38" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".6"/>
+    </linearGradient>
+    <mask id="edge"><path fill="url(#fade)" d="M0 0h256v100H0z"/></mask>
+    <g id="node">
+      <circle r="7.5" fill="#48efd0" opacity=".14"/>
+      <circle r="3.2" fill="#113f44" stroke="#65e6cb" stroke-width="1.6"/>
+    </g>
+    <circle id="leaf" r="2.5" fill="#86dac6"/>
+  </defs>
+  <path fill="url(#grid)" d="M0 0h256v100H0z" mask="url(#edge)"/>
+  <g stroke="#69d5c1" stroke-width="1.3">
+    <path opacity=".32" d="M15 50h55c24 0 24-30 48-30h28m-76 30c24 0 24 30 48 30h28m0-60c21 0 21-12 42-12h36m-78 12c21 0 21 12 42 12h36m-78 48c21 0 21-12 42-12h36m-78 12c21 0 21 12 42 12h36"/>
+    <path d="M34 50h36c24 0 24-30 48-30h28c21 0 21 12 42 12h36"/>
+    <path opacity=".65" d="M70 50h154M70 50c24 0 24 30 48 30h28c21 0 21-12 42-12h36"/>
+  </g>
+  <circle cx="70" cy="50" r="14" stroke="#8cfbde" opacity=".23"/>
+  <circle cx="70" cy="50" r="9" fill="#55edc5" opacity=".2"/>
+  <circle cx="70" cy="50" r="5" fill="#75ebd1" stroke="#b2fff1"/>
+  <use href="#node" x="146" y="20"/><use href="#node" x="146" y="50"/><use href="#node" x="146" y="80"/>
+  <use href="#leaf" x="224" y="8" opacity=".48"/><use href="#leaf" x="224" y="32"/>
+  <use href="#leaf" x="224" y="50"/><use href="#leaf" x="224" y="68"/><use href="#leaf" x="224" y="92" opacity=".48"/>
+</svg>

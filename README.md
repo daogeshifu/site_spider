@@ -86,6 +86,15 @@ python3 run.py --open
 
 启动后访问 **`http://127.0.0.1:8765/`** 即可在界面输入目标 URL、预览匹配规则与输出路径，并实时监控抓取过程。
 
+### 3. API 接入与在线调试
+
+在顶部打开 [API 文档](http://127.0.0.1:8765/api-doc)，或将 [OpenAPI 规范](http://127.0.0.1:8765/openapi.json) 导入接口客户端。文档和工作台共用同一进程、端口与认证配置。文档和接口定义可公开读取，业务接口沿用 `APP_AUTH_TOKEN`。已启用认证时，点击「设置 Token」或在调用时传入 `X-API-Token` 或 `Authorization: Bearer <token>`。调试令牌只保留在当前页面，复制命令后需自行替换占位符。
+
+- [站点爬取](http://127.0.0.1:8765/api-doc#startTask) 是异步任务。可先调用 `POST /api/preview-scope` 核对范围，再调用 `POST /api/tasks/start`。示例按新建任务、最多请求 10 页设置。发送请求会实际抓取目标网站。
+- 保存返回的 `task.task_id`，用 `GET /api/tasks/{task_id}/status` 轮询或订阅 `GET /api/tasks/{task_id}/stream`。终态为 `completed`、`stopped` 或 `error`。再看 `finish_reason` 判断有无达到上限或部分完成的情况。
+- 使用 `GET /api/tasks/{task_id}/urls` 获取分页明细。服务重启后，使用 `task.domain_dir_name` 作为 `{domain}` 查询 `GET /api/domains/{domain}/overview`，从 `files[].name` 选取文件下载。同一站点可能有多个历史任务目录。
+- [单页爬虫模拟](http://127.0.0.1:8765/api-doc#simulate) 同步返回结果。`GET /api/crawler/platforms` 给出平台 ID、默认标识与可选标识。调用 `POST /api/crawler/test` 时传 `url`、`platform` 和可选的 `agent`。仅支持双端的平台可用 `agent=both`，此时从 `result.variants` 逐端读取 `spider.status`，并查看 `result.comparison`。
+
 ---
 
 ## 使用指南
@@ -288,6 +297,7 @@ site_spider/
     │   └── runner.py
     └── web/                    # 多线程流式 HTTP / REST API / SSE / 可选鉴权服务
         ├── server.py
+        ├── api_doc.py          # /api-doc 在线调试及 /openapi.json 共用的接口定义
         ├── crawler_views.py
         ├── templates/
         └── static/

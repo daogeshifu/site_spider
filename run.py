@@ -37,6 +37,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("  Site Spider · 通用站点 URL 结构爬虫 Web 服务已启动")
     print("=" * 60)
     print(f"  访问地址  : {url}")
+    print(f"  API 文档  : {url}api-doc")
     print(f"  健康检查  : {url}healthz")
     print(f"  配置文件  : {cfg.env_file}")
     print(f"  输出目录  : {cfg.output_dir}/<任务目录>/")

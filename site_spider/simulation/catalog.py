@@ -505,3 +505,27 @@ PLATFORMS = (
     ),
 )
 BY_ID = {platform.id: platform for platform in PLATFORMS}
+
+
+def list_platforms() -> list[dict]:
+    """Expose the API's selectable profiles and defaults without request headers."""
+    return [
+        {
+            "id": platform.id,
+            "name": platform.name,
+            "group": platform.group,
+            "identity": platform.identity,
+            "default_agent": platform.agents[0].id,
+            "supports_dual": platform.has_dual_device,
+            "agents": [
+                {
+                    "id": agent.id,
+                    "purpose": agent.purpose,
+                    "device": agent.device,
+                    "supports_render": platform.render_for(agent) is not None,
+                }
+                for agent in platform.agents
+            ],
+        }
+        for platform in PLATFORMS
+    ]

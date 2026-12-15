@@ -343,7 +343,7 @@
     const rawUrl = els.targetUrl.value.trim();
     if (!rawUrl) {
       els.urlMetaStrip.classList.add("hidden");
-      els.outputFolderPath.textContent = "output/<独立任务目录>/";
+      els.outputFolderPath.textContent = "输入网址后显示保存路径";
       return;
     }
     try {
@@ -1015,7 +1015,7 @@
       const res = await apiFetch("/api/domains");
       const currentVal = els.domainHistorySelect.value;
       els.domainHistorySelect.innerHTML =
-        `<option value="">选择历史任务（${res.domains.length}）</option>` +
+        `<option value="">历史任务（${res.domains.length}）</option>` +
         res.domains
           .map(
             (d) =>
@@ -1477,7 +1477,7 @@
       state.manualSubpath = false;
       els.customSubpath.value = "";
       els.urlMetaStrip.classList.add("hidden");
-      els.outputFolderPath.textContent = "output/<独立任务目录>/";
+      els.outputFolderPath.textContent = "输入网址后显示保存路径";
       scheduleScopePreview();
     });
     els.targetUrl.addEventListener("keydown", (e) => {

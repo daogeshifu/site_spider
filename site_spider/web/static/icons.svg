@@ -113,4 +113,40 @@ SOFTWARE.
     <path d="M8 15h8" />
     <path d="M11 11v7" />
   </symbol>
+  <symbol id="audit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M11 20H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v5M3 8h17M7 5.5h.1"/><circle cx="16" cy="15.5" r="4"/><path d="m19 18.5 3 3"/>
+  </symbol>
+  <symbol id="external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M6 18 18 6M6 6h12v12"/>
+  </symbol>
+  <symbol id="robot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M12 7V3H9M2 12v4m20-4v4M8.5 12v2m7-2v2m-5.5 3h4"/><rect x="4" y="7" width="16" height="14" rx="4"/>
+  </symbol>
+  <symbol id="book" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M12 6c-3-2.5-6-2.5-10-2v15c4-.5 7-.5 10 2 3-2.5 6-2.5 10-2V4c-4-.5-7-.5-10 2Zm0 0v15"/>
+  </symbol>
+  <symbol id="arrow-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M12 4v16m-6-6 6 6 6-6"/>
+  </symbol>
+  <symbol id="arrow-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M12 20V4m-6 6 6-6 6 6"/>
+  </symbol>
+  <symbol id="globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M2.5 12h19"/>
+  </symbol>
+  <symbol id="branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="3" y="3" width="7" height="7" rx="2"/><path d="M6.5 10v6a2 2 0 0 0 2 2H14m-4-12h4"/><rect x="14" y="3" width="7" height="6" rx="2"/><rect x="14" y="15" width="7" height="6" rx="2"/>
+  </symbol>
+  <symbol id="check-circle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <circle cx="12" cy="12" r="9.5"/><path d="m8 12 3 3 5-6"/>
+  </symbol>
+  <symbol id="page" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8Zm0 0v5h5M9 12h6m-6 4h4"/>
+  </symbol>
+  <symbol id="queue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="m12 3 10 5-10 5L2 8Zm10 9-10 5-10-5m20 4-10 5-10-5"/>
+  </symbol>
+  <symbol id="speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M3.5 18a9.5 9.5 0 1 1 17 0H3.5ZM6 13H5m7-6V6m-4 3L7 8m6 5 4-5"/><circle cx="12" cy="14" r="1.5"/>
+  </symbol>
 </svg>

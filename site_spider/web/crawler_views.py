@@ -3,26 +3,14 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache
 from html import escape
-from pathlib import Path
-from string import Template
 from urllib.parse import urlencode
 
 from ..simulation.catalog import GROUPS, PLATFORMS, REVIEWED_ON, Agent, Platform
+from .views import render_page, render_template
 
-TEMPLATES = Path(__file__).with_name("templates")
 GROUP_LABELS = dict(zip(GROUPS, ("搜索引擎", "国内 AI 引擎", "海外 AI 引擎", "社交平台")))
 GROUP_ICONS = dict(zip(GROUPS, ("sitemap", "activity", "topology-star-3", "link")))
-
-
-@lru_cache(maxsize=16)
-def _load_template(filename: str) -> Template:
-    return Template((TEMPLATES / filename).read_text(encoding="utf-8"))
-
-
-def _template(filename: str, **fields: str) -> str:
-    return _load_template(filename).substitute(fields)
 
 
 def _icon(name: str) -> str:
@@ -61,14 +49,14 @@ def _catalog(query: str) -> str:
         groups.append(f'<section class="platform-group" data-category="{escape(group)}">'
                       f'<h3>{_icon(GROUP_ICONS[group])}{label}<span class="group-total">{len(items)}</span></h3>'
                       f'<ul>{"".join(rows)}</ul></section>')
-    return _template("crawler-list.html", count=str(len(PLATFORMS)), group_count=str(len(GROUPS)),
-                     render_count=str(sum(p.render is not None for p in PLATFORMS)),
-                     filters="".join(filters), groups="".join(groups))
+    return render_template("crawler-list.html", count=str(len(PLATFORMS)), group_count=str(len(GROUPS)),
+                           render_count=str(sum(p.render is not None for p in PLATFORMS)),
+                           filters="".join(filters), groups="".join(groups))
 
 
 def _stage(kind: str, title: str, headers: dict) -> str:
-    return _template("crawler-stage.html", kind=kind, title=title,
-                     headers=escape(json.dumps(headers, ensure_ascii=False)), hidden="hidden" if kind == "render" else "")
+    return render_template("crawler-stage.html", kind=kind, title=title,
+                           headers=escape(json.dumps(headers, ensure_ascii=False)), hidden="hidden" if kind == "render" else "")
 
 
 def _ua_entries(p: Platform, agents: list[Agent]) -> list[dict[str, str]]:
@@ -233,7 +221,7 @@ def _profile(p: Platform, target: str, query: str, token: str | None) -> str:
     if p.render:
         render_ua = initial_render.user_agent if initial_render else p.render.user_agent
         stages += _stage("render", "JavaScript 渲染", {"User-Agent": render_ua})
-    return _template(
+    return render_template(
         "crawler-result.html",
         query=query,
         target=escape(target),
@@ -260,4 +248,4 @@ def crawler_page(platform: Platform | None, target: str = "", agent: str | None 
     query = "?" + escape(urlencode({"url": target})) if target else ""
     content = _profile(platform, target, query, agent) if platform else _catalog(query)
     title = f"{platform.name}爬虫模拟" if platform else "爬虫模拟"
-    return _template("crawler.html", title=escape(title), content=content)
+    return render_page("crawler.html", title=escape(title), content=content)

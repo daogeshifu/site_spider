@@ -20,14 +20,15 @@ from ..config import AppConfig
 from ..exporter import build_summary_xlsx_name
 from ..models import CrawlRequest
 from ..scope import ScopePolicy
-from ..simulation.catalog import BY_ID
+from ..simulation.catalog import BY_ID, list_platforms
 from ..simulation.runner import simulate
 from ..task_manager import TaskManager
 from ..task_output import find_task_cache, preview_new_folder
+from .api_doc import openapi_spec
 from .crawler_views import crawler_page
+from .views import render_page
 
 WEB_DIR = Path(__file__).resolve().parent
-TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 _AUTH_COOKIE_NAME = "site_spider_token"
 _STREAM_CHUNK_BYTES = 64 * 1024
@@ -109,6 +110,7 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
         self._send_json(
             {"ok": False, "error": "需要认证，请提供有效的访问令牌", "auth_required": True},
             status=401,
+            head_only=self.command == "HEAD",
         )
         return False
 
@@ -145,7 +147,17 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as exc:
-            raise ValueError(f"JSON 请求体格式错误: {exc}")
+            raise ValueError(f"JSON 请求体格式错误: {exc}") from exc
+
+    def _send_html(self, page: str, *, head_only: bool) -> None:
+        body = page.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
 
     def _serve_file(self, path: Path, as_attachment: bool = False, head_only: bool = False) -> None:
         if not path.is_file():
@@ -221,21 +233,21 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
 
             # UI & Static assets
             if path in ("/", "/index.html"):
-                self._serve_file(TEMPLATES_DIR / "index.html", head_only=head_only)
+                self._send_html(render_page("index.html"), head_only=head_only)
+                return
+            if path in ("/api-doc", "/api-doc/"):
+                self._send_html(render_page("api-doc.html"), head_only=head_only)
+                return
+            if path == "/openapi.json":
+                self._send_json(openapi_spec(), head_only=head_only)
                 return
             if path.rstrip("/") == "/crawler-test" or path.startswith("/crawler-test/"):
                 slug = path.rstrip("/")[len("/crawler-test"):].lstrip("/")
                 if slug and slug not in BY_ID:
                     self._send_error_json(404, "未找到该爬虫平台")
                     return
-                body = crawler_page(BY_ID.get(slug), q_str("url")[:8192], q_str("agent")).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(body)
+                page = crawler_page(BY_ID.get(slug), q_str("url")[:8192], q_str("agent"))
+                self._send_html(page, head_only=head_only)
                 return
             if path.startswith("/static/"):
                 rel = path[len("/static/"):]
@@ -246,6 +258,10 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if not self._require_auth(qs):
+                return
+
+            if path == "/api/crawler/platforms":
+                self._send_json({"ok": True, "platforms": list_platforms()}, head_only=head_only)
                 return
 
             # Config & Domains
@@ -625,7 +641,7 @@ class SpiderRequestHandler(BaseHTTPRequestHandler):
 
     def _write_sse(self, event_name: str, data: Any) -> None:
         payload = json.dumps(data, ensure_ascii=False)
-        frame = f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8")
+        frame = f"event: {event_name}\ndata: {payload}\n\n".encode()
         self.wfile.write(frame)
         self.wfile.flush()
 
