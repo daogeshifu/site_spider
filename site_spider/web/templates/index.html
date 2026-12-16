@@ -17,74 +17,72 @@
 
   <main class="page-width workspace" id="workspace">
     <header class="page-heading">
-      <div>
-        <h1>站点爬取</h1>
-        <p>从 Sitemap 和站内链接发现页面，生成站点结构树和抓取报告。</p>
-      </div>
+      <h1>站点爬取</h1>
       <div class="workspace-actions">
         <label class="history-picker">
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#history"/></svg>
           <select id="domainHistorySelect" aria-label="选择历史任务"><option value="">历史任务</option></select>
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"/></svg>
         </label>
-        <a class="btn btn-secondary" href="#liveResultSection">查看结果<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-down"/></svg></a>
+        <a class="btn btn-ghost jump-results" href="#liveResultSection">查看结果<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-down"/></svg></a>
       </div>
     </header>
     <div id="toastBanner" class="toast hidden" role="status"></div>
+    <div id="initError" class="error-notice" hidden>
+      <span id="initErrorText" role="alert"></span>
+      <button id="btnRetryInit" class="btn btn-secondary btn-sm" type="button">重新加载</button>
+    </div>
     <div id="authBanner" class="auth-banner hidden" role="region" aria-label="访问令牌认证">
       <div class="auth-banner-text">
-        <strong>服务已启用访问认证</strong>
-        <span>请输入环境变量 <code>APP_AUTH_TOKEN</code> 对应的访问令牌以继续操作。</span>
+        <strong>需要身份验证</strong>
+        <span>输入服务访问令牌后即可抓取。</span>
       </div>
       <div class="auth-banner-form">
-        <input id="authTokenInput" type="password" aria-label="访问令牌" placeholder="输入访问令牌" autocomplete="off">
-        <button id="btnAuthLogin" class="btn btn-primary btn-sm" type="button">验证并登录</button>
+        <input id="authTokenInput" type="password" aria-label="访问令牌" placeholder="APP_AUTH_TOKEN" autocomplete="off">
+        <button id="btnAuthLogin" class="btn btn-primary btn-sm" type="button">验证令牌</button>
       </div>
     </div>
 
     <div class="workspace-grid">
-      <section class="card config-card" id="crawl-config" aria-labelledby="configHeading">
-        <div class="card-heading">
-          <span class="heading-icon"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#adjustments-horizontal"></use></svg></span>
-          <h2 id="configHeading">抓取配置</h2>
-        </div>
-
+      <section class="config-card" id="crawl-config" aria-labelledby="configHeading">
+        <h2 id="configHeading" class="visually-hidden">抓取配置</h2>
         <div class="config-fields">
           <div class="target-field">
             <label class="field-label" for="targetUrl">目标网址</label>
             <div class="url-row">
               <div class="url-input-wrap">
                 <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg>
-                <input id="targetUrl" type="url" placeholder="https://example.com/docs/" autocomplete="off" spellcheck="false">
+                <input id="targetUrl" type="url" aria-describedby="targetUrlError" placeholder="https://example.com" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false">
               </div>
-              <button id="btnStart" class="btn btn-primary" type="button">
-                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#player-play"></use></svg>开始抓取
+              <button id="btnStart" class="btn btn-primary" type="button" disabled>
+                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#player-play"></use></svg><span id="btnStartLabel">开始抓取</span>
               </button>
             </div>
+            <p id="targetUrlError" class="field-error" role="alert" hidden></p>
           </div>
 
           <fieldset class="field-group">
             <legend class="field-label">抓取范围</legend>
             <div class="scope-grid">
-              <label class="choice scope-card" data-scope="root">
+              <label class="choice scope-card" data-scope="root" title="仅抓取当前域名">
                 <input type="radio" name="crawlScope" value="root">
                 <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#globe"/></svg>根目录</span>
-                <span class="choice-desc">当前域名全站</span>
+                <span class="visually-hidden">当前域名全站</span>
               </label>
-              <label class="choice scope-card" data-scope="subdomain">
+              <label class="choice scope-card" data-scope="subdomain" title="包含主域名及其子域名">
                 <input type="radio" name="crawlScope" value="subdomain">
                 <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#branch"/></svg>跨子域名</span>
-                <span class="choice-desc">主域及子域名</span>
+                <span class="visually-hidden">主域及子域名</span>
               </label>
-              <label class="choice scope-card selected" data-scope="subpath">
+              <label class="choice scope-card selected" data-scope="subpath" title="仅抓取指定路径下的页面">
                 <input type="radio" name="crawlScope" value="subpath" checked>
                 <span class="choice-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"/></svg>子目录</span>
-                <span class="choice-desc">仅限指定路径</span>
+                <span class="visually-hidden">仅限指定路径</span>
               </label>
             </div>
             <div id="customSubpathWrap" class="subpath-field">
               <label for="customSubpath">路径前缀 <small>可选</small></label>
-              <input id="customSubpath" type="text" placeholder="自动提取网址路径，可修改" autocomplete="off" spellcheck="false">
+              <input id="customSubpath" type="text" placeholder="默认使用网址中的路径" autocomplete="off" spellcheck="false">
             </div>
             <details id="urlMetaStrip" class="scope-preview hidden">
               <summary><svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg>查看匹配规则 <code id="metaHost">—</code></summary>
@@ -103,18 +101,18 @@
           </fieldset>
           <fieldset class="field-group">
             <legend class="field-label">缓存策略</legend>
-            <div class="scope-grid">
+            <div class="cache-options">
               <label class="choice">
                 <input type="radio" name="cacheMode" value="supplement" checked>
-                <span class="choice-title">续抓</span><span class="choice-desc">沿用已有缓存</span>
+                <span class="choice-title">续抓</span><span class="visually-hidden">沿用已有缓存</span>
               </label>
               <label class="choice">
                 <input type="radio" name="cacheMode" value="clear">
-                <span class="choice-title">清空重抓</span><span class="choice-desc">清除当前缓存</span>
+                <span class="choice-title">清空重抓</span><span class="visually-hidden">清除当前缓存</span>
               </label>
               <label class="choice">
                 <input type="radio" name="cacheMode" value="new">
-                <span class="choice-title">新建任务</span><span class="choice-desc">单独保存结果</span>
+                <span class="choice-title">新建任务</span><span class="visually-hidden">单独保存结果</span>
               </label>
             </div>
             <div id="cacheStatus" class="scope-preview" role="status"></div>
@@ -123,7 +121,7 @@
 
         <details id="advancedSettings" class="advanced">
           <summary>
-            <strong>高级设置</strong><span id="settingsSummary">每次 2,000 页 · 详情 10/模板 · 6 线程</span>
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#adjustments-horizontal"/></svg><strong>高级设置</strong><span id="settingsSummary">每次 2,000 页 · 详情 10/模板 · 6 线程</span>
             <svg class="icon disclosure-icon" aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg>
           </summary>
           <div class="advanced-body">
@@ -173,7 +171,17 @@
         </div>
       </section>
 
-      <section class="card monitor-card" aria-labelledby="monitorHeading">
+      <section class="recent-panel" aria-labelledby="recentHeading">
+        <h2 id="recentHeading">最近任务</h2>
+        <div id="recentTasks"></div>
+        <div class="recent-empty">
+          <img src="/static/crawl-map.svg" width="288" height="132" alt="">
+          <p id="recentMessage" role="status">正在读取历史任务…</p>
+          <button type="button" id="retryHistory" class="btn btn-secondary btn-sm" hidden>重新加载</button>
+        </div>
+      </section>
+
+      <section class="monitor-card" aria-labelledby="monitorHeading">
         <div class="monitor-console">
           <div class="monitor-header">
             <div class="card-heading">
@@ -199,11 +207,12 @@
             <li class="step" data-phase="exporting">导出</li>
           </ol>
           <div class="current-url"><span>当前 URL</span><code id="currentUrlText">—</code></div>
+          <p id="monitorNotice" class="field-error" role="status" hidden></p>
           <div class="task-actions">
             <button id="btnPauseResume" class="btn btn-warning hidden" type="button"><span id="btnPauseResumeLabel">暂停抓取</span></button>
             <button id="btnStop" class="btn btn-danger hidden" type="button">停止并导出</button>
-            <button id="btnExportNow" class="btn btn-on-dark hidden" type="button">立即导出</button>
-            <button id="btnReturnToTask" class="btn btn-on-dark hidden" type="button">返回当前任务</button>
+            <button id="btnExportNow" class="btn btn-secondary hidden" type="button">立即导出</button>
+            <button id="btnReturnToTask" class="btn btn-secondary hidden" type="button">返回当前任务</button>
           </div>
         </div>
         <div class="kpi-grid">
@@ -228,10 +237,9 @@
       </section>
     </div>
 
-    <section class="card results-card" id="liveResultSection" aria-labelledby="resultsHeading">
+    <section class="results-card" id="liveResultSection" tabindex="-1" aria-labelledby="resultsHeading">
       <div class="results-header">
         <div class="card-heading">
-          <span class="heading-icon"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#sitemap"></use></svg></span>
           <h2 id="resultsHeading">抓取结果</h2>
           <span id="viewingDomainTag" class="domain-tag hidden"></span>
           <span id="adapterBadge" class="adapter-pill hidden"></span>
@@ -244,6 +252,10 @@
         </div>
       </div>
 
+      <div id="resultsError" class="error-notice" hidden>
+        <span id="resultsErrorText" role="alert"></span>
+        <button id="btnRetryResults" class="btn btn-secondary btn-sm" type="button">重试</button>
+      </div>
       <div id="historyActionBar" class="history-action-bar hidden">
         <div><strong id="historyActionTitle">历史任务</strong><span id="historyActionDesc"></span></div>
         <div class="action-group">
@@ -272,13 +284,13 @@
 
       <div class="tab-panel active" id="tab-tree" role="tabpanel" aria-labelledby="view-tree">
         <div class="panel-toolbar tree-toolbar">
-          <span class="panel-hint">展开栏目查看下级结构，点击「查看明细」筛选 URL。</span>
+          <span class="panel-hint">点击栏目展开，选择「查看明细」筛选 URL。</span>
           <div class="action-group">
             <button id="btnExpandAll" class="btn btn-secondary btn-sm" type="button">全部展开</button>
             <button id="btnCollapseAll" class="btn btn-secondary btn-sm" type="button">全部折叠</button>
           </div>
         </div>
-        <div id="structureTreeContainer" class="tree-container"><div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div></div>
+        <div id="structureTreeContainer" class="tree-container"><div class="empty-state">开始抓取或打开历史任务，即可查看站点结构。</div></div>
       </div>
 
       <div class="tab-panel" id="tab-urls" role="tabpanel" aria-labelledby="view-urls" hidden>
@@ -299,7 +311,7 @@
           <input id="filterL2" type="text" aria-label="筛选二级栏目" placeholder="二级栏目">
           <button id="btnFilterClear" class="btn btn-ghost btn-sm" type="button">重置筛选</button>
         </div>
-        <div class="table-wrap" role="region" aria-label="URL 明细，可横向滚动" tabindex="0">
+        <div class="table-wrap" role="region" aria-label="URL 明细" tabindex="0">
           <table class="data-table">
             <thead><tr><th scope="col">URL 与标题</th><th scope="col">状态</th><th scope="col">阶段</th><th scope="col">类型</th><th scope="col">栏目层级</th><th scope="col">深度</th><th scope="col">来源</th></tr></thead>
             <tbody id="urlsTableBody"><tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr></tbody>
@@ -324,7 +336,7 @@
             <label class="check-label"><input id="autoScrollLog" type="checkbox" checked>自动滚动</label>
           </div>
         </div>
-        <div id="logConsole" class="log-console" tabindex="0" aria-label="抓取日志"><div class="log-line log-INFO">等待任务启动…</div></div>
+        <div id="logConsole" class="log-console" tabindex="0" aria-label="抓取日志"><div class="log-line log-INFO log-empty">暂无运行日志。</div></div>
       </div>
 
       <div class="tab-panel" id="tab-files" role="tabpanel" aria-labelledby="view-files" hidden>
@@ -333,5 +345,15 @@
       </div>
     </section>
   </main>
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+    <form method="dialog">
+      <h2 id="confirmTitle">删除历史任务？</h2>
+      <p id="confirmMessage">将永久删除 <code id="confirmDirectory"></code> 下的数据库和所有导出报告，无法撤销。</p>
+      <div class="action-group">
+        <button id="confirmCancel" value="cancel" class="btn btn-secondary" autofocus>取消</button>
+        <button id="confirmAction" value="delete" class="btn btn-danger">确认删除</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

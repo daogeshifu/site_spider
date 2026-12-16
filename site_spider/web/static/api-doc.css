@@ -122,8 +122,6 @@ button.inline { display: inline; font-weight: 550; color: var(--primary); }
 #docs-main #status.failed { color: #ffb6a6; }
 #output { max-height: 420px; }
 #next { padding: 14px 18px; display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 13px; }
-#auth { max-width: min(420px, calc(100% - 32px)); border: none; padding: 24px; border-radius: 12px; color: var(--ink); }
-#auth::backdrop { background: rgb(15 45 37 / 35%); }
 #auth label { display: block; margin: 18px 0 6px; font: 13px var(--mono); }
 #token { width: 100%; }
 #clear { margin-right: auto; }

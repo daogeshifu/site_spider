@@ -3,23 +3,27 @@
 
   const state = {
     config: null,
+    initializing: false,
+    starting: false,
     taskId: null,
     taskStatus: "idle",
     latestSnapshot: null,
     viewingDomain: null, // when browsing historical domain folder
     viewingDomainOverview: null,
+    historyRequest: null,
     sse: null,
     pollTimer: null,
     refreshTimer: null,
     activeTab: "tree",
-    lastTreeDataKey: "",
-    lastUrlsDataKey: "",
+    resultSource: "",
+    results: { tree: {}, urls: {} },
     page: 1,
     pageSize: 50,
     totalUrls: 0,
     logEntries: [],
     expandedL1: new Set(),
     previewTimer: null,
+    previewRequest: null,
     manualSubpath: false,
     scopedTaskFolders: false,
     previewCacheDir: "",
@@ -247,7 +251,9 @@
       throw new Error(data.error || "需要输入访问令牌进行认证");
     }
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || data.message || `请求失败 (${resp.status})`);
+      const error = new Error(data.error || data.message || `请求失败 (${resp.status})`);
+      error.status = resp.status;
+      throw error;
     }
     return data;
   }
@@ -332,14 +338,25 @@
     els.resultDownloadBanner.classList.remove("hidden");
   }
 
+  function setTargetError(message = "") {
+    $("targetUrlError").textContent = message;
+    $("targetUrlError").hidden = !message;
+    if (message) els.targetUrl.setAttribute("aria-invalid", "true");
+    else els.targetUrl.removeAttribute("aria-invalid");
+  }
+
   function scheduleScopePreview() {
     clearTimeout(state.previewTimer);
+    state.previewRequest = null;
+    els.urlMetaStrip.classList.add("hidden");
+    setTargetError();
     state.previewCacheDir = "";
     if (state.scopedTaskFolders) $("cacheStatus").textContent = "";
     state.previewTimer = setTimeout(updateScopePreview, 180);
   }
 
   async function updateScopePreview() {
+    const request = state.previewRequest = Symbol();
     const rawUrl = els.targetUrl.value.trim();
     if (!rawUrl) {
       els.urlMetaStrip.classList.add("hidden");
@@ -355,7 +372,7 @@
         method: "POST",
         body: JSON.stringify({ url: rawUrl, scope, custom_subpath, cache_mode, ignore_query_params }),
       });
-      if (rawUrl !== els.targetUrl.value.trim() || scope !== getSelectedScope() ||
+      if (state.previewRequest !== request || rawUrl !== els.targetUrl.value.trim() || scope !== getSelectedScope() ||
           custom_subpath !== customSubpathOverride() || cache_mode !== selectedCacheMode() ||
           ignore_query_params !== els.ignoreQuery.checked) return;
       const p = res.preview;
@@ -378,8 +395,13 @@
       els.rulePreviewRoot.textContent = p.scopes.root.rule;
       els.rulePreviewSubdomain.textContent = p.scopes.subdomain.rule;
       els.rulePreviewSubpath.textContent = p.scopes.subpath.rule;
-    } catch (_) {
-      // Ignore incomplete URL typing
+    } catch (err) {
+      if (state.previewRequest !== request || els.targetUrl.value.trim() !== rawUrl) return;
+      els.urlMetaStrip.classList.add("hidden");
+      if (err.status === 400) setTargetError(err.message);
+      else if (state.scopedTaskFolders && els.authBanner.classList.contains("hidden")) {
+        $("cacheStatus").textContent = "暂时无法预览抓取范围，请检查网络后重试。";
+      }
     }
   }
 
@@ -426,6 +448,7 @@
 
   function updateControlButtons(status) {
     state.taskStatus = status || "idle";
+    syncResultSource();
     const inHistory = Boolean(state.viewingDomain);
     const limited = state.taskStatus === "completed" && isLimited(state.latestSnapshot?.finish_reason);
     els.globalStatusBadge.className = `status-badge status-${inHistory ? "history" : limited ? "partial" : state.taskStatus}`;
@@ -433,10 +456,13 @@
 
     const isActive = ["running", "pausing", "paused", "stopping"].includes(state.taskStatus);
     const isStopping = state.taskStatus === "stopping";
-    els.btnStart.disabled = isActive || !state.scopedTaskFolders;
-    const hasCache = state.viewingDomainOverview?.files.some((file) => file.name === "site_urls.db");
-    els.btnHistorySupplement.disabled = isActive || !hasCache || !state.scopedTaskFolders;
-    els.btnHistoryClearRecrawl.disabled = isActive || !hasCache || !state.scopedTaskFolders;
+    const busy = state.initializing || state.starting;
+    els.btnStart.disabled = busy || isActive || !state.scopedTaskFolders;
+    els.btnStart.setAttribute("aria-busy", String(busy));
+    $("btnStartLabel").textContent = state.initializing ? "加载中" : state.starting ? "启动中" : "开始抓取";
+    const hasCache = state.viewingDomainOverview?.files?.some((file) => file.name === "site_urls.db");
+    els.btnHistorySupplement.disabled = busy || isActive || !hasCache || !state.scopedTaskFolders;
+    els.btnHistoryClearRecrawl.disabled = busy || isActive || !hasCache || !state.scopedTaskFolders;
     els.btnHistoryRegenExcel.disabled = !hasCache || state.viewingDomainOverview?.legacy_subpath_folder;
     const isViewingActiveDir = isActive && state.latestSnapshot?.domain_dir_name === state.viewingDomain;
     els.btnHistoryDelete.disabled = !state.viewingDomain || isViewingActiveDir;
@@ -444,7 +470,8 @@
     els.btnPauseResume.classList.toggle("hidden", !isActive || inHistory);
     els.btnStop.classList.toggle("hidden", !isActive || inHistory);
     els.btnExportNow.classList.toggle("hidden", !state.taskId || inHistory || isStopping);
-    els.btnReturnToTask.classList.toggle("hidden", !inHistory || !state.latestSnapshot);
+    els.btnReturnToTask.classList.toggle("hidden", !inHistory);
+    if (inHistory) els.btnReturnToTask.textContent = state.latestSnapshot ? "返回当前任务" : "退出历史记录";
     els.liveStreamBadge.classList.toggle("hidden", inHistory || state.taskStatus !== "running");
     if (inHistory) return;
 
@@ -492,14 +519,14 @@
     els.progressPctText.parentElement.hidden = percent == null;
     if (percent == null) {
       els.progressPctText.textContent = "—";
-      els.progressFill.style.width = "0%";
+      els.progressFill.style.transform = "scaleX(0)";
       els.progressTrack.removeAttribute("aria-valuenow");
       els.progressTrack.setAttribute("aria-valuetext", "此快照未记录进度");
       return;
     }
     const value = Math.min(100, Math.max(0, Number(percent) || 0));
     els.progressPctText.textContent = `${Number(value.toFixed(1))}%`;
-    els.progressFill.style.width = `${value}%`;
+    els.progressFill.style.transform = `scaleX(${value / 100})`;
     els.progressTrack.setAttribute("aria-valuenow", String(value));
     els.progressTrack.removeAttribute("aria-valuetext");
   }
@@ -555,6 +582,7 @@
     state.latestSnapshot = snap;
     state.taskId = snap.task_id;
     if (selectTask) {
+      setHistoryRequest(null);
       state.viewingDomain = null;
       state.viewingDomainOverview = null;
       els.domainHistorySelect.value = "";
@@ -601,9 +629,13 @@
       totalUrls: snap.discovered_urls,
     });
 
-    if (snap.status === "error" && snap.error_message) {
-      showToast(`抓取发生错误：${snap.error_message}`, "error", 8000);
-    }
+    showMonitorNotice(snap.status === "error" ? snap.error_message || "抓取失败，请查看运行日志。" : "");
+  }
+
+  function showMonitorNotice(message) {
+    const notice = $("monitorNotice");
+    if (notice.textContent !== message) notice.textContent = message;
+    notice.hidden = !message;
   }
 
   // ---------------- Logs Rendering & Filtering ----------------
@@ -631,8 +663,8 @@
     const filtered = state.logEntries.filter(matchesLogFilter);
     if (filtered.length === 0) {
       const empty = document.createElement("div");
-      empty.className = "log-line log-INFO";
-      empty.textContent = state.logEntries.length === 0 ? "等待任务启动…" : "当前筛选条件下无匹配日志。";
+      empty.className = "log-line log-INFO log-empty";
+      empty.textContent = state.logEntries.length ? "当前筛选条件下无匹配日志。" : "暂无运行日志。";
       els.logConsole.appendChild(empty);
       return;
     }
@@ -656,10 +688,11 @@
       state.logEntries.shift();
     }
     els.tabLogCount.textContent = String(state.logEntries.length);
-    if (!matchesLogFilter(entry)) return;
-    if (els.logConsole.children.length === 1 && els.logConsole.firstChild.textContent.includes("当前筛选条件下无匹配日志")) {
-      els.logConsole.innerHTML = "";
+    if (!matchesLogFilter(entry)) {
+      if (state.logEntries.length === 1) renderFilteredLogs();
+      return;
     }
+    els.logConsole.querySelector(".log-empty")?.remove();
     els.logConsole.appendChild(createLogNode(entry));
     if (els.logConsole.children.length > 500) {
       els.logConsole.removeChild(els.logConsole.firstChild);
@@ -673,9 +706,15 @@
 
   function renderStructureTree(tree) {
     const container = els.structureTreeContainer;
+    if (state.viewingDomain) {
+      // Saved overviews include the tree before the first refresh.
+      state.results.tree.key = state.resultSource;
+      state.results.tree.query = "";
+    }
     if (!tree || !tree.nodes || tree.nodes.length === 0) {
       renderStructureTree._lastTree = tree;
-      container.innerHTML = '<div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div>';
+      const waiting = !state.viewingDomain && ["running", "pausing"].includes(state.taskStatus);
+      container.innerHTML = `<div class="empty-state">${waiting ? "正在发现站点栏目…" : "本次抓取暂无栏目结构，可在 URL 明细中查看已发现的页面。"}</div>`;
       return;
     }
 
@@ -869,7 +908,9 @@
     els.btnNextPage.disabled = state.page >= totalPages;
 
     if (items.length === 0) {
-      els.urlsTableBody.innerHTML = `<tr><td colspan="7" class="empty-cell">当前条件下暂无 URL 记录</td></tr>`;
+      const filtered = [els.filterSearch, els.filterCrawlState, els.filterPhase, els.filterPageType, els.filterL1, els.filterL2]
+        .some(field => field.value.trim());
+      els.urlsTableBody.innerHTML = `<tr><td colspan="7" class="empty-cell">${filtered ? "没有匹配的 URL，请调整或重置筛选条件。" : "尚未发现 URL。"}</td></tr>`;
       return;
     }
 
@@ -891,12 +932,12 @@
               <div><a class="url-simulate" href="/crawler-test?url=${encodeURIComponent(item.url)}">爬虫模拟</a></div>
               ${renderUrlEvidence(item, openRows.has(item.url))}
             </td>
-            <td><div class="url-status">${renderUrlState(item)}</div></td>
-            <td><span class="pill ${phaseCls}">${phaseTxt}</span></td>
-            <td><span class="pill pill-type">${item.is_pagination ? "分页" : escapeHtml(item.page_type)}</span></td>
-            <td>${escapeHtml(levels)}</td>
-            <td>${item.depth}</td>
-            <td><code>${escapeHtml(item.sources || "-")}</code></td>
+            <td data-label="状态"><div class="url-status">${renderUrlState(item)}</div></td>
+            <td data-label="阶段"><span class="pill ${phaseCls}">${phaseTxt}</span></td>
+            <td data-label="类型"><span class="pill pill-type">${item.is_pagination ? "分页" : escapeHtml(item.page_type)}</span></td>
+            <td data-label="栏目">${escapeHtml(levels)}</td>
+            <td data-label="深度">${item.depth}</td>
+            <td data-label="来源"><code>${escapeHtml(item.sources || "-")}</code></td>
           </tr>`;
       })
       .join("");
@@ -932,7 +973,7 @@
     }
 
     if (!domainName || !files || files.length === 0) {
-      els.filesGrid.innerHTML = `<div class="empty-state">暂无可下载报表文件；任务暂停、点击「立即导出」或完成后将自动生成。</div>`;
+      els.filesGrid.innerHTML = `<div class="empty-state">${state.viewingDomain ? "这条历史记录暂无导出文件。" : "任务暂停或完成后会生成报告，也可选择「立即导出」。"}</div>`;
       return;
     }
 
@@ -954,32 +995,102 @@
 
   // ---------------- Data Refresh (Active Tab & Dirty-Key Throttled) ----------------
 
-  async function refreshTree(force = false) {
-    const domain = state.viewingDomain;
-    const taskId = state.taskId;
-    if (!domain && !taskId) return;
-    const key = domain ? `dom:${domain}` : snapshotDataKey(state.latestSnapshot);
-    if (!force && !domain && key && key === state.lastTreeDataKey) return;
-    try {
-      const res = await apiFetch(domain
-        ? `/api/domains/${encodeURIComponent(domain)}/overview`
-        : `/api/tasks/${encodeURIComponent(taskId)}/tree`);
-      if (domain === state.viewingDomain && taskId === state.taskId) {
-        state.lastTreeDataKey = key;
-        renderStructureTree(res.tree);
-      }
-    } catch (_) {
-      // silent during transient refresh
+  function showResultError() {
+    const message = state.results[state.activeTab]?.error;
+    $("resultsError").hidden = !message;
+    $("resultsErrorText").textContent = message || "";
+  }
+
+  function syncResultSource() {
+    const source = state.viewingDomain ? `domain:${state.viewingDomain}` : state.taskId || "";
+    if (source === state.resultSource) return;
+    state.resultSource = source;
+    // Switching tasks invalidates pending requests, even if we switch straight back.
+    state.results = { tree: {}, urls: {} };
+    renderStructureTree._lastTree = null;
+    els.structureTreeContainer.removeAttribute("aria-busy");
+    els.urlsTableBody.removeAttribute("aria-busy");
+    state.page = 1;
+    state.totalUrls = 0;
+    els.paginationInfo.textContent = "共 0 条";
+    els.pageIndicator.textContent = "第 1 / 1 页";
+    els.btnPrevPage.disabled = els.btnNextPage.disabled = true;
+    showResultError();
+  }
+
+  function resultPlaceholder(tab, message) {
+    if (tab === "tree") {
+      els.structureTreeContainer.innerHTML = `<div class="empty-state">${message}</div>`;
+    } else {
+      els.urlsTableBody.innerHTML = `<tr><td colspan="7" class="empty-cell">${message}</td></tr>`;
+      els.btnPrevPage.disabled = els.btnNextPage.disabled = true;
+      els.pageIndicator.textContent = "";
+      els.paginationInfo.textContent = "";
     }
   }
 
-  async function refreshUrlsTable(force = false) {
+  async function refreshResult(tab, force, query = "") {
     const domain = state.viewingDomain;
-    const taskId = state.taskId;
-    if (!domain && !taskId) return;
-    const page = state.page;
+    if (!domain && !state.taskId) return;
+    const view = state.results[tab];
+    const isTree = tab === "tree";
+    const key = domain ? state.resultSource : snapshotDataKey(state.latestSnapshot);
+    const sameQuery = view.query === query;
+    if (!force && sameQuery && (view.request || (!domain && !view.error && view.key === key))) return;
+
+    const request = Symbol();
+    view.request = request;
+    const isCurrent = () => state.results[tab] === view && view.request === request;
+    const target = isTree ? els.structureTreeContainer : els.urlsTableBody;
+    const label = isTree ? "结构树" : "URL 明细";
+    const endpoint = domain
+      ? `/api/domains/${encodeURIComponent(domain)}/${isTree ? "overview" : "urls"}`
+      : `/api/tasks/${encodeURIComponent(state.taskId)}/${tab}`;
+
+    // Preserve existing rows and disclosure state on background refreshes only.
+    if (!sameQuery) view.key = null;
+    view.query = query;
+    if (!view.key) resultPlaceholder(tab, `正在加载${label}…`);
+    target.setAttribute("aria-busy", "true");
+    if (force) {
+      view.error = "";
+      showResultError();
+    }
+    try {
+      const res = await apiFetch(endpoint + query);
+      if (!isCurrent()) return;
+      if (isTree) {
+        renderStructureTree(res.tree);
+      } else {
+        const last = Math.max(1, Math.ceil(res.total / state.pageSize));
+        if (state.page > last) {
+          state.page = last;
+          return refreshUrlsTable(true);
+        }
+        renderUrlsTable(res);
+      }
+      view.key = key;
+      view.error = "";
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (!view.key) resultPlaceholder(tab, `暂时无法显示${label}。`);
+      view.error = `${label}${view.key ? "刷新失败，仍显示上次结果" : "加载失败"}。${err.message}`;
+    } finally {
+      if (isCurrent()) {
+        view.request = null;
+        target.removeAttribute("aria-busy");
+        showResultError();
+      }
+    }
+  }
+
+  function refreshTree(force = false) {
+    return refreshResult("tree", force);
+  }
+
+  function refreshUrlsTable(force = false) {
     const params = new URLSearchParams({
-      page: String(page),
+      page: String(state.page),
       page_size: String(state.pageSize),
       search: els.filterSearch.value.trim(),
       crawl_state: els.filterCrawlState.value,
@@ -988,31 +1099,36 @@
       l1: els.filterL1.value.trim(),
       l2: els.filterL2.value.trim(),
     });
-    const key = (domain ? `dom:${domain}` : snapshotDataKey(state.latestSnapshot)) + "|" + params.toString();
-    if (!force && !domain && key === state.lastUrlsDataKey) return;
-    const request = Symbol();
-    state.urlsRequest = request;
-    try {
-      const res = await apiFetch(domain
-        ? `/api/domains/${encodeURIComponent(domain)}/urls?${params}`
-        : `/api/tasks/${encodeURIComponent(taskId)}/urls?${params}`);
-      if (state.urlsRequest === request && domain === state.viewingDomain && taskId === state.taskId && page === state.page) {
-        const last = Math.max(1, Math.ceil(res.total / state.pageSize));
-        if (page > last) {
-          state.page = last;
-          return refreshUrlsTable(true);
-        }
-        state.lastUrlsDataKey = key;
-        renderUrlsTable(res);
-      }
-    } catch (_) {
-      // silent
-    }
+    return refreshResult("urls", force, `?${params}`);
+  }
+
+  const scopeLabels = { root: "根目录", subdomain: "跨子域名", subpath: "子目录" };
+
+  function renderRecentTasks(domains) {
+    // The same most-recent-first list feeds the full history selector.
+    $("recentTasks").innerHTML = domains.slice(0, 4).map((task) => {
+      const name = (task.entry_url || task.domain).replace(/^https?:\/\//i, "");
+      const date = Date.parse(task.exported_at);
+      const time = Number.isNaN(date) ? "" : new Date(date).toLocaleString("zh-CN", {
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+      });
+      const detail = [task.legacy_subpath_folder ? "旧域名归档" : scopeLabels[task.scope], time].filter(Boolean);
+      return `<button type="button" data-domain="${escapeHtml(task.domain)}" title="${escapeHtml(task.domain)}">
+        <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#globe"/></svg>
+        <span class="recent-identity"><strong>${escapeHtml(name)}</strong><small>${escapeHtml(detail.join(" · ") || task.domain)}</small></span>
+        <span class="recent-count">${task.exported_at || task.total_unique_urls ? formatNumber(task.total_unique_urls) + " URL" : "未导出"}</span>
+        <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"/></svg>
+      </button>`;
+    }).join("");
+    $("recentMessage").textContent = domains.length ? "" : "还没有任务，首次抓取后可在这里查看报告。";
+    $("retryHistory").hidden = true;
   }
 
   async function refreshDomainHistory() {
+    $("retryHistory").disabled = true;
     try {
       const res = await apiFetch("/api/domains");
+      renderRecentTasks(res.domains);
       const currentVal = els.domainHistorySelect.value;
       els.domainHistorySelect.innerHTML =
         `<option value="">历史任务（${res.domains.length}）</option>` +
@@ -1028,7 +1144,12 @@
         els.domainHistorySelect.value = "";
       }
     } catch (_) {
-      // ignore
+      if (!$("recentTasks").childElementCount) {
+        $("recentMessage").textContent = "无法读取历史任务。";
+        $("retryHistory").hidden = false;
+      }
+    } finally {
+      $("retryHistory").disabled = false;
     }
   }
 
@@ -1040,14 +1161,13 @@
       state.sse = null;
     }
     clearInterval(state.pollTimer);
+    state.pollTimer = null;
     clearInterval(state.refreshTimer);
   }
 
   function connectTaskStream(taskId) {
     disconnectStream();
     state.taskId = taskId;
-    state.lastTreeDataKey = "";
-    state.lastUrlsDataKey = "";
 
     // Only refresh the currently visible result tab when counts actually change
     state.refreshTimer = setInterval(() => {
@@ -1065,6 +1185,7 @@
       state.sse = es;
 
       es.addEventListener("snapshot", (ev) => {
+        if (state.sse !== es) return;
         const snap = JSON.parse(ev.data);
         renderSnapshot(snap);
         if (["completed", "stopped", "error"].includes(snap.status)) {
@@ -1077,6 +1198,7 @@
       });
 
       es.addEventListener("logs_init", (ev) => {
+        if (state.taskId !== taskId) return;
         const payload = JSON.parse(ev.data);
         resetLogs();
         (payload.logs || []).forEach((item) => state.logEntries.push(item));
@@ -1085,10 +1207,11 @@
       });
 
       es.addEventListener("log", (ev) => {
-        appendLogEntry(JSON.parse(ev.data));
+        if (state.taskId === taskId) appendLogEntry(JSON.parse(ev.data));
       });
 
       es.onerror = () => {
+        if (state.sse !== es) return;
         if (["completed", "stopped", "error"].includes(state.taskStatus)) {
           disconnectStream();
           return;
@@ -1104,9 +1227,10 @@
 
   function startFallbackPolling(taskId) {
     clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(async () => {
+    const timer = setInterval(async () => {
       try {
         const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/status`);
+        if (state.pollTimer !== timer || state.taskId !== taskId) return;
         renderSnapshot(res.task);
         if (["completed", "stopped", "error"].includes(res.task.status)) {
           refreshTree(true);
@@ -1116,9 +1240,12 @@
           disconnectStream();
         }
       } catch (_) {
-        // ignore transient poll error
+        if (state.pollTimer === timer && state.taskId === taskId && !state.viewingDomain) {
+          showMonitorNotice("进度同步中断，正在重连。下方显示的是上次同步的数据。");
+        }
       }
     }, 1500);
+    state.pollTimer = timer;
   }
 
   // ---------------- Task Actions ----------------
@@ -1127,7 +1254,7 @@
     if (els.btnStart.disabled || !state.scopedTaskFolders) return;
     const url = els.targetUrl.value.trim();
     if (!url) {
-      showToast("请先输入目标网站 URL", "error");
+      setTargetError("请先输入目标网址。");
       els.targetUrl.focus();
       return;
     }
@@ -1169,24 +1296,30 @@
     };
 
     try {
-      els.btnStart.disabled = true;
-      els.resultDownloadBanner.classList.add("hidden");
-      resetLogs();
-      state.page = 1;
-      state.expandedL1.clear();
+      state.starting = true;
+      updateControlButtons(state.taskStatus);
+      setTargetError();
       const res = await apiFetch("/api/tasks/start", {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      resetLogs();
+      state.expandedL1.clear();
       renderSnapshot(res.task, true);
       connectTaskStream(res.task.task_id);
       refreshTree(true);
       refreshUrlsTable(true);
-      const modeZh = cacheMode === "new" ? "独立任务" : cacheMode === "clear" ? "清除缓存重抓" : "基于缓存补充抓取";
-      showToast(`任务已启动（${modeZh}）！报告：output/${res.task.domain_dir_name}/${res.task.xlsx_filename || ""}`, "success");
+      showToast("已开始抓取。", "success", 2200);
     } catch (err) {
-      els.btnStart.disabled = false;
-      showToast(err.message, "error", 6000);
+      if (err.status === 400 && url === els.targetUrl.value.trim()) {
+        setTargetError(err.message);
+        els.targetUrl.focus();
+      } else {
+        showToast(err.message, "error", 6000);
+      }
+    } finally {
+      state.starting = false;
+      updateControlButtons(state.taskStatus);
     }
   }
 
@@ -1236,11 +1369,20 @@
     }
   }
 
+  function setHistoryRequest(request) {
+    state.historyRequest = request;
+    if (request) els.domainHistorySelect.setAttribute("aria-busy", "true");
+    else els.domainHistorySelect.removeAttribute("aria-busy");
+  }
+
   async function loadSavedDomain(domain) {
     if (!domain) return;
+    const request = Symbol();
+    setHistoryRequest(request);
+    const isCurrent = () => request === state.historyRequest && els.domainHistorySelect.value === domain;
     try {
       const res = await apiFetch(`/api/domains/${encodeURIComponent(domain)}/overview`);
-      if (els.domainHistorySelect.value !== domain) return;
+      if (!isCurrent()) return;
       state.viewingDomain = domain;
       state.viewingDomainOverview = res;
       state.page = 1;
@@ -1257,9 +1399,9 @@
       els.adapterBadge.textContent = sum.adapter_name ? `适配器: ${sum.adapter_name}` : "";
       els.logHint.textContent = "历史站点的完整日志可在「导出文件」中下载 crawl.log。此处显示当前任务的实时日志。";
 
+      showMonitorNotice("");
       els.historyActionBar.classList.remove("hidden");
       els.historyActionTitle.textContent = `已爬取站点：${domain}（缓存 ${formatNumber(total)} 条 URL）`;
-      const scopeLabels = { root: "根目录", subdomain: "跨子域名", subpath: "子目录" };
       els.historyActionDesc.textContent = res.legacy_subpath_folder
         ? `${entryUrl} · 旧域名归档，续抓和重抓将使用对应的子目录任务。`
         : `${entryUrl} · ${scopeLabels[savedScope] || savedScope}`;
@@ -1289,13 +1431,18 @@
         totalUrls: total,
       });
       await refreshUrlsTable(true);
-      showToast(`已加载单域名目录 output/${domain}/`, "info", 3000);
+      return isCurrent();
     } catch (err) {
-      showToast(err.message, "error");
+      if (!isCurrent()) return;
+      els.domainHistorySelect.value = state.viewingDomain || "";
+      showToast(`无法打开历史任务。${err.message}`, "error");
+    } finally {
+      if (request === state.historyRequest) setHistoryRequest(null);
     }
   }
 
   function returnToCurrentTask() {
+    setHistoryRequest(null);
     if (!state.latestSnapshot) {
       state.viewingDomain = null;
       state.viewingDomainOverview = null;
@@ -1303,12 +1450,15 @@
       els.historyActionBar.classList.add("hidden");
       els.resultDownloadBanner.classList.add("hidden");
       els.viewingDomainTag.classList.add("hidden");
-      els.structureTreeContainer.innerHTML = '<div class="empty-state">开始抓取或选择历史任务后，可查看栏目结构。</div>';
+      els.structureTreeContainer.innerHTML = '<div class="empty-state">开始抓取或打开历史任务，即可查看站点结构。</div>';
       els.urlsTableBody.innerHTML = '<tr><td colspan="7" class="empty-cell">暂无 URL 数据</td></tr>';
       els.filesGrid.innerHTML = '<div class="empty-state">任务暂停、完成或手动导出后，可在这里下载文件。</div>';
       els.phaseLabelText.textContent = "等待抓取任务";
       els.phaseContextText.textContent = "";
       els.currentUrlText.textContent = "—";
+      els.exportDirFullPath.textContent = "—";
+      els.splitDomainsNotice.classList.add("hidden");
+      els.logHint.textContent = "按时间查看抓取、暂停和导出事件。";
       els.adapterBadge.classList.add("hidden");
       updateProgress(0);
       updateStepper("", "idle");
@@ -1363,12 +1513,24 @@
     }
   }
 
+  function confirmHistoryDeletion(domain) {
+    const dialog = $("confirmDialog");
+    const directory = `output/${domain}/`;
+    if (typeof dialog.showModal !== "function") {
+      return window.confirm(`确认永久删除历史任务目录 ${directory} 及其全部数据库和导出报告？此操作不可撤销。`);
+    }
+    $("confirmDirectory").textContent = directory;
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "delete"), { once: true });
+      dialog.showModal();
+    });
+  }
+
   async function handleHistoryDelete() {
     const domain = state.viewingDomain;
     if (!domain) return;
-    if (!window.confirm(`确认永久删除历史任务目录 output/${domain}/ 及其全部数据库和导出报告？此操作不可撤销。`)) {
-      return;
-    }
+    if (!(await confirmHistoryDeletion(domain)) || state.viewingDomain !== domain || els.btnHistoryDelete.disabled) return;
     try {
       els.btnHistoryDelete.disabled = true;
       await apiFetch(`/api/domains/${encodeURIComponent(domain)}`, { method: "DELETE" });
@@ -1387,6 +1549,7 @@
   }
 
   async function handleAuthLogin() {
+    if (els.btnAuthLogin.disabled) return;
     const token = (els.authTokenInput.value || "").trim();
     if (!token) {
       showToast("请输入访问令牌", "error");
@@ -1414,6 +1577,7 @@
 
   function switchTab(tabName) {
     state.activeTab = tabName;
+    showResultError();
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const selected = btn.dataset.tab === tabName;
       btn.classList.toggle("active", selected);
@@ -1434,6 +1598,11 @@
   }
 
   function bindEvents() {
+    $("btnRetryInit").addEventListener("click", loadInitialData);
+    $("btnRetryResults").addEventListener("click", () => {
+      if (state.activeTab === "tree") refreshTree(true);
+      if (state.activeTab === "urls") refreshUrlsTable(true);
+    });
     els.btnAuthLogin.addEventListener("click", handleAuthLogin);
     els.authTokenInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") handleAuthLogin();
@@ -1492,21 +1661,38 @@
     els.btnPauseResume.addEventListener("click", handlePauseOrResume);
     els.btnStop.addEventListener("click", handleStop);
     els.btnExportNow.addEventListener("click", handleExportNow);
-    els.btnReturnToTask.addEventListener("click", returnToCurrentTask);
-    els.btnManualRefresh.addEventListener("click", () => {
-      refreshTree(true);
-      refreshUrlsTable(true);
-      refreshDomainHistory();
+    els.btnReturnToTask.addEventListener("click", () => {
+      returnToCurrentTask();
+      if (!state.latestSnapshot) els.targetUrl.focus();
+    });
+    els.btnManualRefresh.addEventListener("click", async () => {
+      els.btnManualRefresh.disabled = true;
+      els.btnManualRefresh.setAttribute("aria-busy", "true");
+      try {
+        await Promise.all([refreshTree(true), refreshUrlsTable(true), refreshDomainHistory()]);
+      } finally {
+        els.btnManualRefresh.removeAttribute("aria-busy");
+        els.btnManualRefresh.disabled = false;
+      }
     });
 
+    $("retryHistory").addEventListener("click", refreshDomainHistory);
+    $("recentTasks").addEventListener("click", (event) => {
+      const row = event.target.closest("button[data-domain]");
+      if (!row) return;
+      els.domainHistorySelect.value = row.dataset.domain;
+      els.domainHistorySelect.dispatchEvent(new Event("change"));
+    });
     els.domainHistorySelect.addEventListener("change", async () => {
       const dom = els.domainHistorySelect.value;
       if (!dom) {
         returnToCurrentTask();
         return;
       }
-      await loadSavedDomain(dom);
-      if (state.viewingDomain === dom) $("liveResultSection").scrollIntoView({ block: "start" });
+      if (await loadSavedDomain(dom)) {
+        $("liveResultSection").focus({ preventScroll: true });
+        $("liveResultSection").scrollIntoView({ block: "start" });
+      }
     });
 
     // Tabs
@@ -1607,6 +1793,10 @@
   // ---------------- Boot ----------------
 
   async function loadInitialData() {
+    if (state.initializing) return;
+    state.initializing = true;
+    $("initError").hidden = true;
+    updateControlButtons(state.taskStatus);
     try {
       const data = await apiFetch("/api/config");
       const cfg = data.config;
@@ -1660,7 +1850,18 @@
         refreshUrlsTable(true);
       }
     } catch (err) {
-      showToast(`初始化配置失败：${err.message}`, "error");
+      state.scopedTaskFolders = false;
+      if (els.authBanner.classList.contains("hidden")) {
+        $("initErrorText").textContent = `无法加载抓取配置。${err.message}`;
+        $("initError").hidden = false;
+      }
+    } finally {
+      if (!els.authBanner.classList.contains("hidden") || !$("initError").hidden) {
+        $("recentMessage").textContent = !els.authBanner.classList.contains("hidden")
+          ? "验证令牌后可访问历史记录。" : "暂时无法读取历史记录。";
+      }
+      state.initializing = false;
+      updateControlButtons(state.taskStatus);
     }
   }
 
